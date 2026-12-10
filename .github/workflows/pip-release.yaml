@@ -1,0 +1,190 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+name: pip release
+
+# Builds the wheels behind `pip install spurdb`: the release binary, one wheel per platform.
+# Only a manual run uploads: to TestPyPI, or to PyPI when asked. Both use PyPI Trusted
+# Publishing, so the repository holds no upload token. A pull request that changes the
+# packaging builds and tests the wheels and uploads nothing. For a release, run this on the
+# release tag so PyPI and the GitHub Release come from the same commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      index:
+        description: Where to upload the wheels
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+  pull_request:
+    paths:
+      - pyproject.toml
+      - .github/workflows/pip-release.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      # Sets the wheel's macOS tag and the C++ build's minimum version together.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # release.yml refuses a tag that differs from the Cargo.toml version; without the same
+      # check here PyPI could get a version the GitHub Release does not have.
+      - name: tag matches the Cargo.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2; exit 1; }
+
+      # The setup steps mirror .github/build-setup.yml, which the binary release uses.
+      - name: free disk
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      # spurdb embeds dashboard/dist, so npm runs before cargo.
+      - name: build dashboard
+        run: cd dashboard && npm ci && npm run build
+
+      - name: install license tools
+        run: bash scripts/licenses/install-tools.sh "$HOME/.cargo/bin"
+
+      - name: check release licenses and collect notices
+        run: bash scripts/licenses/release.sh LICENSE.third-party dashboard/dist/THIRD-PARTY-LICENSES.txt "${{ matrix.target }}"
+
+      # manylinux_2_28 builds against glibc 2.28, so the wheel installs on older distributions
+      # than the runner's own glibc would allow. Features and profile come from pyproject.toml.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.16.0
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --out dist
+
+      - name: wheel carries the license files
+        run: |
+          for name in LICENSE.txt NOTICE LICENSE.third-party LICENSE.rust-standard-library.html; do
+            unzip -l dist/*.whl | grep -q "licenses/$name\$" || { echo "wheel is missing $name" >&2; exit 1; }
+          done
+
+      # The runner is this wheel's own platform: install it, start the server and write traces.
+      - name: installed wheel serves writes
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          venv/bin/spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+          for _ in $(seq 1 60); do grep -q 'dashboard listening' spurdb.log && break; sleep 1; done
+          venv/bin/spurdb load-sample-traces || { cat spurdb.log; exit 1; }
+          kill %1
+
+      # The runner's glibc is newer than the wheel's tag promises; this image has glibc 2.28.
+      - name: wheel installs and runs on glibc 2.28
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "quay.io/pypa/manylinux_2_28_$(uname -m)" sh -ec '
+            /opt/python/cp312-cp312/bin/python -m venv /venv
+            /venv/bin/pip install /dist/*.whl
+            /venv/bin/spurdb help'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # TestPyPI never accepts the same version twice, so a repeated trial run keeps the first upload.
+  publish-testpypi:
+    name: publish to TestPyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.index == 'testpypi'
+    needs: wheels
+    runs-on: ubuntu-22.04
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  publish-pypi:
+    name: publish to PyPI
+    if: github.event_name == 'workflow_dispatch' && inputs.index == 'pypi'
+    needs: wheels
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # After an upload, `pip install spurdb` from the index must work on every platform.
+  verify-install:
+    name: pip install (${{ matrix.runner }})
+    needs: [publish-testpypi, publish-pypi]
+    if: always() && (needs.publish-testpypi.result == 'success' || needs.publish-pypi.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      INDEX: ${{ needs.publish-pypi.result == 'success' && 'https://pypi.org/simple/' || 'https://test.pypi.org/simple/' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # The index can take a minute to list a new upload.
+      - name: pip install spurdb from the index and write traces
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          python3 -m venv "$RUNNER_TEMP/venv"
+          cd "$RUNNER_TEMP"
+          for attempt in 1 2 3 4 5 6; do
+            venv/bin/pip install --no-cache-dir -i "$INDEX" "spurdb==$version" && break
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep 30
+          done
+          venv/bin/spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+          for _ in $(seq 1 60); do grep -q 'dashboard listening' spurdb.log && break; sleep 1; done
+          venv/bin/spurdb load-sample-traces || { cat spurdb.log; exit 1; }
+          kill %1

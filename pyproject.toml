@@ -1,0 +1,38 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Packages the spurdb binary as a wheel, so `pip install spurdb` needs no Rust toolchain.
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "spurdb"
+description = "An open-source database on object storage for AI agents"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE.txt", "NOTICE", "LICENSE.third-party", "LICENSE.rust-standard-library.html"]
+requires-python = ">=3.8"
+keywords = ["opentelemetry", "otlp", "tracing", "iceberg", "parquet"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+]
+# The version comes from Cargo.toml.
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/onehouseinc/spurdb"
+Issues = "https://github.com/onehouseinc/spurdb/issues"
+
+[tool.maturin]
+bindings = "bin"
+# Keep in step with `features` in dist-workspace.toml: the wheel ships the release binary.
+no-default-features = true
+features = ["jemalloc", "duckdb-bundled", "dashboard"]
+profile = "dist"
+locked = true
+strip = true
