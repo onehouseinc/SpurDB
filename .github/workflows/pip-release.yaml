@@ -4,9 +4,10 @@
 name: pip release
 
 # Builds the wheels behind `pip install spurdb`: the release binary, one wheel per platform.
-# A manual run uploads them to TestPyPI, or to PyPI when asked; a version tag uploads them to
-# PyPI. Both use PyPI Trusted Publishing, so the repository holds no upload token. A pull
-# request that changes the packaging builds the wheels and uploads nothing.
+# Only a manual run uploads: to TestPyPI, or to PyPI when asked. Both use PyPI Trusted
+# Publishing, so the repository holds no upload token. A pull request that changes the
+# packaging builds and tests the wheels and uploads nothing. For a release, run this on the
+# release tag so PyPI and the GitHub Release come from the same commit.
 
 on:
   workflow_dispatch:
@@ -20,9 +21,6 @@ on:
     paths:
       - pyproject.toml
       - .github/workflows/pip-release.yaml
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+*'
 
 permissions:
   contents: read
@@ -55,7 +53,7 @@ jobs:
       # release.yml refuses a tag that differs from the Cargo.toml version; without the same
       # check here PyPI could get a version the GitHub Release does not have.
       - name: tag matches the Cargo.toml version
-        if: github.event_name == 'push'
+        if: github.ref_type == 'tag'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2; exit 1; }
@@ -144,7 +142,7 @@ jobs:
 
   publish-pypi:
     name: publish to PyPI
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.index == 'pypi')
+    if: github.event_name == 'workflow_dispatch' && inputs.index == 'pypi'
     needs: wheels
     runs-on: ubuntu-22.04
     environment: pypi
