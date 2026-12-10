@@ -1,0 +1,70 @@
+/* Copyright 2026 Onehouse, Inc. */
+/* SPDX-License-Identifier: Apache-2.0 */
+
+:root {
+  --bg: #ffffff;
+  --bg-muted: #f7f7f8;
+  --bg-hover: #f0f1f3;
+  --bg-selected: #e8effd;
+  --fg: #1c1d21;
+  --fg-muted: #6b6f76;
+  --border: #e4e5e8;
+  --accent: #2f6fed;
+  --danger: #c93030;
+  --warn: #b7791f;
+  --t-generation: #7c5cff;
+  --t-tool: #e8871e;
+  --t-span: #2f9e8f;
+  --t-event: #d6457a;
+  --t-other: #8a8f98;
+  --shadow: 0 8px 32px rgb(0 0 0 / 0.18);
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --fs: 13px;
+  --fs-s: 12px;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111214;
+    --bg-muted: #18191c;
+    --bg-hover: #202226;
+    --bg-selected: #1e2a44;
+    --fg: #e6e7ea;
+    --fg-muted: #9a9ea6;
+    --border: #2a2c31;
+    --accent: #6d9bff;
+    --danger: #f06a6a;
+    --warn: #e0a84a;
+    --shadow: 0 8px 32px rgb(0 0 0 / 0.6);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: var(--fs) / 1.4 var(--font);
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
