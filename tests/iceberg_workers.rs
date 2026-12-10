@@ -311,7 +311,8 @@ impl StorageWriter for OrderedStorage {
             return Err(SinkError::Storage("marker failure".into()));
         }
         if path.ends_with(".parquet") {
-            let marker_suffix = format!("{}.marker", path.replace(['/', ':'], "_"));
+            let (_, file) = path.split_once("/data/").unwrap();
+            let marker_suffix = format!("/{}.marker", file.replace('/', "_"));
             assert!(
                 self.calls
                     .lock()
@@ -676,4 +677,33 @@ async fn local_iceberg_writes_do_not_consume_cloud_upload_slots() {
     published(&writer, 1).await;
     workers.drain().await.unwrap();
     drop(held);
+}
+
+// A marker named after the data file's whole path passed the filesystem's 255-byte name limit here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_storage_path_still_writes_publishes_and_clears_its_marker() {
+    let short = config("long-path");
+    let root = std::path::PathBuf::from(short.warehouse.trim_start_matches("file://"))
+        .join("n".repeat(120))
+        .join("n".repeat(120));
+    std::fs::create_dir_all(&root).unwrap();
+    let config = IcebergConfig {
+        warehouse: format!("file://{}", root.display()),
+        ..short
+    };
+    let writer = Arc::new(IcebergWriter::from_config(&config).await.unwrap());
+    let workers = Workers::with_table_writer(writer.clone(), worker_config()).unwrap();
+    write(&workers, "long").await.unwrap();
+    let table = published(&writer, 1).await;
+    let markers =
+        std::path::PathBuf::from(table.metadata().location().trim_start_matches("file://"))
+            .join(".spurdb/markers");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while std::fs::read_dir(&markers).unwrap().next().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the marker of a published file must be deleted");
+    workers.drain().await.unwrap();
 }
