@@ -1,0 +1,113 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# All-in-one spurdb on Kubernetes: writes, Flight SQL and the dashboard in one pod.
+# For separate writer and query-service pods, apply spurdb-writer.yaml and
+# spurdb-query-service.yaml instead.
+# SpurDB has no authentication: restrict access with a NetworkPolicy or a private Service.
+#
+#   kubectl create namespace spurdb
+#   kubectl -n spurdb apply -f deploy/k8s/spurdb.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spurdb
+  labels:
+    app.kubernetes.io/name: spurdb
+spec:
+  # Keep 1: the default /data is pod-local, so a second replica would read only its own writes.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spurdb
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spurdb
+    spec:
+      # S3: bind a ServiceAccount to an IAM role (IRSA / EKS Pod Identity); the AWS SDK picks it up.
+      # serviceAccountName: spurdb
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      # SIGTERM drains buffered spans and in-flight queries before exit.
+      terminationGracePeriodSeconds: 90
+      containers:
+        - name: spurdb
+          # Build from this repo: docker build --target runtime -t spurdb .
+          image: spurdb:latest
+          imagePullPolicy: IfNotPresent
+          # The image default, `spurdb start-server --storage-path /data`, runs the writer and the query
+          # service (with the dashboard). /data is an emptyDir (lost with the pod); for durable output set
+          # args to ["start-server", "--storage-path", "s3://bucket/prefix"] (docs/configurations.md).
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+            - name: flight-sql
+              containerPort: 8815
+            - name: dashboard
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9464
+          env:
+            - name: SPURDB_LOG_FORMAT
+              value: json
+            # S3 without IRSA: standard AWS env, e.g. AWS_REGION plus keys from a Secret.
+            # - name: AWS_REGION
+            #   value: us-east-1
+          # Every listener starts only after both services are prepared, so one probe covers both.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: otlp-http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: otlp-http
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1536Mi
+            limits:
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # The engine downloads its extensions into $HOME=/tmp at startup.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spurdb
+  labels:
+    app.kubernetes.io/name: spurdb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spurdb
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: flight-sql
+      port: 8815
+      targetPort: flight-sql
+    - name: dashboard
+      port: 8080
+      targetPort: dashboard

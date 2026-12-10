@@ -1,0 +1,93 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Query-service deployment: spurdb start-server --services query_service runs Flight SQL and the dashboard.
+# Pairs with spurdb-writer.yaml. Set both deployments to the same
+# shared storage and catalog before applying; the writer's default emptyDir is not shared.
+# SpurDB has no authentication: restrict access with a NetworkPolicy or a private Service.
+#
+#   kubectl -n spurdb apply -f deploy/k8s/spurdb-writer.yaml
+#   kubectl -n spurdb apply -f deploy/k8s/spurdb-query-service.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spurdb-query-service
+  labels:
+    app.kubernetes.io/name: spurdb-query-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spurdb-query-service
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spurdb-query-service
+    spec:
+      # Read-only S3 role via IRSA / EKS Pod Identity.
+      # serviceAccountName: spurdb-query-service
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      terminationGracePeriodSeconds: 90
+      containers:
+        - name: spurdb-query-service
+          # Same image as spurdb-writer.yaml; the query service includes the dashboard.
+          image: spurdb:latest
+          imagePullPolicy: IfNotPresent
+          args: ["start-server", "--storage-path", "s3://change-me/spurdb", "--services", "query_service"]
+          ports:
+            - name: flight-sql
+              containerPort: 8815
+            - name: metrics
+              containerPort: 9464
+            - name: dashboard
+              containerPort: 8080
+          env:
+            - name: SPURDB_LOG_FORMAT
+              value: json
+            # - name: AWS_REGION
+            #   value: us-east-1
+          # For Iceberg, start the writer first so the table exists.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # The engine downloads its extensions into $HOME=/tmp at startup.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spurdb-query-service
+  labels:
+    app.kubernetes.io/name: spurdb-query-service
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spurdb-query-service
+  ports:
+    - name: flight-sql
+      port: 8815
+      targetPort: flight-sql
+    - name: dashboard
+      port: 8080
+      targetPort: dashboard

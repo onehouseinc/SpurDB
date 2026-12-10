@@ -1,0 +1,11 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+target
+.git
+.github
+docs
+dashboard/node_modules
+dashboard/dist
+dashboard/test-results
+dashboard/playwright-report

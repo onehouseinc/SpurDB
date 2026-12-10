@@ -1,0 +1,96 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Write-only spurdb (start-server --services writer) on Kubernetes: OTLP/HTTP on 4318, no Flight SQL
+# or dashboard. Pair it with spurdb-query-service.yaml for a split deployment, or use
+# spurdb.yaml for all services in one pod.
+# SpurDB has no authentication: restrict access with a NetworkPolicy or a private Service.
+#
+#   kubectl create namespace spurdb
+#   kubectl -n spurdb apply -f deploy/k8s/spurdb-writer.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spurdb-writer
+  labels:
+    app.kubernetes.io/name: spurdb-writer
+spec:
+  # Parquet scales out; Iceberg past 1: see docs/configurations.md (expiry, marker recovery).
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: spurdb-writer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: spurdb-writer
+    spec:
+      # S3: bind a ServiceAccount to an IAM role (IRSA / EKS Pod Identity); the AWS SDK picks it up.
+      # serviceAccountName: spurdb-writer
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      # SIGTERM drains and flushes buffered spans before exit.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: spurdb-writer
+          # Build from this repo: docker build --target runtime -t spurdb .
+          image: spurdb:latest
+          imagePullPolicy: IfNotPresent
+          # /data is an emptyDir (lost with the pod). For durable output use s3://bucket/prefix, gs://...
+          # or az://... (docs/configurations.md). With spurdb-query-service.yaml, both must use the same
+          # storage path and catalog.
+          args: ["start-server", "--storage-path", "/data", "--services", "writer"]
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+          env:
+            - name: SPURDB_LOG_FORMAT
+              value: json
+            # S3 without IRSA: standard AWS env, e.g. AWS_REGION plus keys from a Secret.
+            # - name: AWS_REGION
+            #   value: us-east-1
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: otlp-http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: otlp-http
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spurdb-writer
+  labels:
+    app.kubernetes.io/name: spurdb-writer
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: spurdb-writer
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
