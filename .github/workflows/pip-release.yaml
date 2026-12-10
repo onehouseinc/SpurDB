@@ -1,14 +1,25 @@
 # Copyright 2026 Onehouse, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-name: python release
+name: pip release
 
 # Builds the wheels behind `pip install spurdb`: the release binary, one wheel per platform.
-# A manual run uploads them to TestPyPI; a version tag uploads them to PyPI. Both use PyPI
-# Trusted Publishing, so the repository holds no upload token.
+# A manual run uploads them to TestPyPI, or to PyPI when asked; a version tag uploads them to
+# PyPI. Both use PyPI Trusted Publishing, so the repository holds no upload token. A pull
+# request that changes the packaging builds the wheels and uploads nothing.
 
 on:
   workflow_dispatch:
+    inputs:
+      index:
+        description: Where to upload the wheels
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+  pull_request:
+    paths:
+      - pyproject.toml
+      - .github/workflows/pip-release.yaml
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
@@ -100,7 +111,7 @@ jobs:
   # TestPyPI never accepts the same version twice, so a repeated trial run keeps the first upload.
   publish-testpypi:
     name: publish to TestPyPI
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.index == 'testpypi'
     needs: wheels
     runs-on: ubuntu-22.04
     environment: testpypi
@@ -119,7 +130,7 @@ jobs:
 
   publish-pypi:
     name: publish to PyPI
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.index == 'pypi')
     needs: wheels
     runs-on: ubuntu-22.04
     environment: pypi

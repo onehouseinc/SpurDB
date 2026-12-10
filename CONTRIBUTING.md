@@ -215,7 +215,7 @@ Only `spurdb::server` is public. See [docs/crate-layout.md](docs/crate-layout.md
 
 A new dependency must carry a license on the allowlist, or CI's `licenses` job and the dashboard build fail. Adding a license to the allowlist is a legal decision: raise it in the issue first, then add it to `deny.toml`, `deny-release.toml` and `about.toml` for Rust, or `dashboard/vite.config.ts` for the dashboard.
 
-Release binaries use the features in `dist-workspace.toml` and must pass `deny-release.toml`, which has no copyleft exceptions. The wheels behind `pip install spurdb` are the same binary, built by `.github/workflows/python-release.yml` with the features in `pyproject.toml`; keep the two feature lists identical. The optional development profiler is checked separately under `deny.toml`.
+Release binaries use the features in `dist-workspace.toml` and must pass `deny-release.toml`, which has no copyleft exceptions. The wheels behind `pip install spurdb` are the same binary, built by `.github/workflows/pip-release.yaml` with the features in `pyproject.toml`; keep the two feature lists identical. The optional development profiler is checked separately under `deny.toml`.
 
 To regenerate the release notices, build the dashboard and run the commands below from the repository root. They install two tools into `~/.cargo/bin` and write `LICENSE.third-party` and `LICENSE.rust-standard-library.html` into the repository root, both of which git ignores:
 
