@@ -96,11 +96,25 @@ jobs:
             unzip -l dist/*.whl | grep -q "licenses/$name\$" || { echo "wheel is missing $name" >&2; exit 1; }
           done
 
-      - name: installed wheel runs
+      # The runner is this wheel's own platform: install it, start the server and write traces.
+      - name: installed wheel serves writes
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
-          "$RUNNER_TEMP/venv/bin/spurdb" --help
+          cd "$RUNNER_TEMP"
+          venv/bin/spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+          for _ in $(seq 1 60); do grep -q 'dashboard listening' spurdb.log && break; sleep 1; done
+          venv/bin/spurdb load-sample-traces || { cat spurdb.log; exit 1; }
+          kill %1
+
+      # The runner's glibc is newer than the wheel's tag promises; this image has glibc 2.28.
+      - name: wheel installs and runs on glibc 2.28
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" "quay.io/pypa/manylinux_2_28_$(uname -m)" sh -ec '
+            /opt/python/cp312-cp312/bin/python -m venv /venv
+            /venv/bin/pip install /dist/*.whl
+            /venv/bin/spurdb help'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -143,3 +157,36 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # After an upload, `pip install spurdb` from the index must work on every platform.
+  verify-install:
+    name: pip install (${{ matrix.runner }})
+    needs: [publish-testpypi, publish-pypi]
+    if: always() && (needs.publish-testpypi.result == 'success' || needs.publish-pypi.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-14, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      INDEX: ${{ needs.publish-pypi.result == 'success' && 'https://pypi.org/simple/' || 'https://test.pypi.org/simple/' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # The index can take a minute to list a new upload.
+      - name: pip install spurdb from the index and write traces
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          python3 -m venv "$RUNNER_TEMP/venv"
+          cd "$RUNNER_TEMP"
+          for attempt in 1 2 3 4 5 6; do
+            venv/bin/pip install --no-cache-dir -i "$INDEX" "spurdb==$version" && break
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep 30
+          done
+          venv/bin/spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+          for _ in $(seq 1 60); do grep -q 'dashboard listening' spurdb.log && break; sleep 1; done
+          venv/bin/spurdb load-sample-traces || { cat spurdb.log; exit 1; }
+          kill %1
