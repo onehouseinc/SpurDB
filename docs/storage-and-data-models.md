@@ -50,7 +50,7 @@ Both the writer and query service support external catalogs. Set `SPURDB_ICEBERG
 
 ### Plain Parquet format
 
-To write plain Parquet files instead of an Iceberg table, set `SPURDB_TABLE_FORMAT=parquet`. Use the same storage path and format for the writer and query service. The writer and the query service both support a local path, Amazon S3 and Google Cloud Storage in either format. See [storage path](configurations.md#storage-path).
+To write plain Parquet files instead of an Iceberg table, set `SPURDB_TABLE_FORMAT=parquet`. Use the same storage path and format for the writer and query service. The writer and the query service both support a local path, Amazon S3 and Google Cloud Storage in the Iceberg and Parquet formats. See [storage path](configurations.md#storage-path).
 
 ## Terminology
 

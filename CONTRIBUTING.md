@@ -34,7 +34,6 @@ The local scripts also need `git` and `curl`. Debug, release and check builds to
 | Local development stack | `jq` and `openssl` |
 | `iceberg-rest` mode of the local scripts | Docker |
 | Prebuilt DuckDB libraries and license notices | `jq` and `python3` |
-| The checks before a push and the pre-commit hook, which build the `hudi` feature | `protoc`, the Protocol Buffers compiler |
 
 Clone the repository, enable the pre-commit hook, and run the smoke test to confirm the environment works:
 
@@ -98,6 +97,7 @@ cargo check --no-default-features --lib --features read
 cargo test --no-default-features --features "$F"
 cargo clippy --no-default-features --all-targets --features duckdb-engine,dashboard -- -D warnings
 cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard -- -D warnings
+cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,hudi -- -D warnings
 cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service
 cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests
 cargo test --no-default-features --features duckdb-engine,dashboard --lib server

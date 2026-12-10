@@ -8,6 +8,7 @@ use arrow::datatypes::{DataType, TimestampMicrosecondType};
 use arrow::record_batch::RecordBatch;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use spurdb::common::config::{Compression, TableFormat, TableLocation, TableType};
+use spurdb::common::error::SinkError;
 use spurdb::common::schema::SchemaVersion;
 use spurdb::writer::hudi::HudiWriter;
 use spurdb::writer::otlp::{AnyValue, Span};
@@ -49,7 +50,7 @@ fn location(tag: &str) -> (Directory, TableLocation) {
 async fn open(
     location: &TableLocation,
     compression: Compression,
-) -> Result<(Arc<HudiWriter>, Workers), spurdb::common::error::SinkError> {
+) -> Result<(Arc<HudiWriter>, Workers), SinkError> {
     let writer = Arc::new(HudiWriter::open(location, SchemaVersion::V1, compression).await?);
     let workers = Workers::with_table_writer(
         writer.clone(),
@@ -214,6 +215,8 @@ async fn the_table_is_keyed_by_trace_and_span_and_has_no_metadata_table() {
         ("hoodie.table.recordkey.fields", "trace_id,span_id"),
         ("hoodie.table.partition.fields", "date"),
         ("hoodie.table.ordering.fields", "written_at"),
+        ("hoodie.table.version", "9"),
+        ("hoodie.table.timeline.timezone", "UTC"),
         ("spurdb.schema-version", "V1"),
     ] {
         assert_eq!(
@@ -289,22 +292,253 @@ async fn concurrent_writes_are_each_acked_and_stored_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn data_files_use_the_configured_compression() {
     use parquet::basic::Compression as Codec;
-    for (tag, compression, codec) in [
-        ("zstd", Compression::Zstd(None), "ZSTD"),
-        ("lz4", Compression::Lz4, "LZ4"),
-        ("none", Compression::None, "UNCOMPRESSED"),
-    ] {
+    // The footer records no zstd level, so the reader reports the default one.
+    let cases = [
+        (
+            "zstd",
+            Compression::Zstd(None),
+            Codec::ZSTD(Default::default()),
+        ),
+        // hudi-rs has no LZ4_RAW, the codec the other formats write for `lz4`.
+        ("lz4", Compression::Lz4, Codec::LZ4),
+        ("none", Compression::None, Codec::UNCOMPRESSED),
+    ];
+    for (tag, compression, expected) in cases {
         let (_dir, location) = location(tag);
         let (_writer, workers) = open(&location, compression).await.unwrap();
         write(&workers, vec![span("a", 0)]).await;
         let files = files_ending(&table_dir(&location).join("date=2026-02-10"), ".parquet");
         let reader = SerializedFileReader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
         let written: Codec = reader.metadata().row_group(0).column(0).compression();
-        assert!(
-            format!("{written:?}").starts_with(codec),
-            "{tag}: {written:?}"
-        );
+        assert_eq!(written, expected, "{tag}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_map_is_stored_as_its_entries_and_a_missing_map_as_null() {
+    let (_dir, location) = location("maps");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let with = |id: &str, attributes: &[(&str, &str)]| Span {
+        attributes: attributes
+            .iter()
+            .map(|(key, value)| (key.to_string(), AnyValue::Str(value.to_string())))
+            .collect(),
+        ..span(id, 0)
+    };
+    let spans = vec![
+        with("none", &[]),
+        with("one", &[("b.key", "1")]),
+        with("two", &[("c.key", "3"), ("a.key", "2")]),
+    ];
+    write(&workers, spans).await;
+
+    let mut stored = Vec::new();
+    for batch in writer.read_all().await.unwrap() {
+        let attributes = batch.column_by_name("attributes").unwrap().as_list::<i32>();
+        let span_ids = strings(std::slice::from_ref(&batch), "span_id");
+        for (row, id) in span_ids.into_iter().enumerate() {
+            let entries = attributes.is_valid(row).then(|| {
+                let entries = attributes.value(row);
+                let column = |name: &str| {
+                    let values = entries.as_struct().column_by_name(name).unwrap();
+                    let values = arrow::compute::cast(values, &DataType::Utf8).unwrap();
+                    let values = values.as_string::<i32>();
+                    (0..values.len())
+                        .map(|i| values.value(i).to_string())
+                        .collect::<Vec<_>>()
+                };
+                column("key")
+                    .into_iter()
+                    .zip(column("value"))
+                    .collect::<Vec<_>>()
+            });
+            stored.push((id, entries));
+        }
+    }
+    stored.sort();
+    let entries = |pairs: &[(&str, &str)]| {
+        Some(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        stored,
+        [
+            ("none".to_string(), None),
+            ("one".to_string(), entries(&[("b.key", "1")])),
+            (
+                "two".to_string(),
+                entries(&[("a.key", "2"), ("c.key", "3")])
+            ),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_that_already_holds_files_is_not_made_a_hudi_table() {
+    let (_dir, location) = location("occupied");
+    let day = table_dir(&location).join("date=2026-02-10");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(day.join("traces-w-0-0000000000.parquet"), b"other format").unwrap();
+    let Err(error) = open(&location, Compression::Zstd(None)).await else {
+        panic!("created a Hudi table over another format's files");
+    };
+    let error = error.to_string();
+    assert!(error.contains("needs an empty directory"), "{error}");
+    assert!(error.contains("traces-w-0-0000000000.parquet"), "{error}");
+    assert!(!table_dir(&location).join(".hoodie").exists());
+}
+
+/// A directory without write or read permission until dropped, to fail the storage calls in it.
+#[cfg(unix)]
+struct Locked(PathBuf);
+
+#[cfg(unix)]
+impl Locked {
+    /// `None` for root, which no mode stops.
+    fn new(dir: PathBuf, mode: u32) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return None;
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        Some(Self(dir))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+async fn try_write(workers: &Workers, id: &str) -> Result<(), SinkError> {
+    let request = SpanWrite {
+        written_at_micros: 1000,
+        event_bytes: 64,
+        body_bytes: 64,
+    };
+    workers.write_spans(vec![span(id, 0)], request).await
+}
+
+async fn span_ids(writer: &HudiWriter) -> Vec<String> {
+    let mut ids = strings(&writer.read_all().await.unwrap(), "span_id");
+    ids.sort();
+    ids
+}
+
+fn timeline(location: &TableLocation, suffix: &str) -> usize {
+    files_ending(&table_dir(location).join(".hoodie/timeline"), suffix).len()
+}
+
+const DAY: &str = "date=2026-02-10";
+
+/// A commit fails before its instant is requested (timeline locked) or after, while it stores
+/// data files (day folder locked). Either way the write is refused, and the retry lands once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_commit_is_not_acked_and_its_retry_stores_the_span_once() {
+    for (tag, locked, rollbacks) in [("fence", ".hoodie/timeline", 0), ("data", DAY, 1)] {
+        let (_dir, location) = location(tag);
+        let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0)]).await;
+
+        let Some(lock) = Locked::new(table_dir(&location).join(locked), 0o555) else {
+            return;
+        };
+        let refused = try_write(&workers, "b").await;
+        drop(lock);
+        assert!(
+            matches!(refused, Err(SinkError::Flush(_))),
+            "{tag}: {refused:?}"
+        );
+        assert_eq!(span_ids(&writer).await, ["a"], "{tag}");
+        assert_eq!(workers.buffered_bytes(), 0, "{tag}");
+
+        try_write(&workers, "b").await.unwrap();
+        assert_eq!(span_ids(&writer).await, ["a", "b"], "{tag}");
+        assert_eq!(timeline(&location, ".rollback"), rollbacks, "{tag}");
+        assert_eq!(timeline(&location, ".commit"), 2, "{tag}");
+        let files = files_ending(&table_dir(&location).join(DAY), ".parquet");
+        assert_eq!(files.len(), 2, "{tag}: {files:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_writer_rolls_back_the_commit_its_predecessor_left_pending() {
+    let (_dir, location) = location("pending");
+    {
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0)]).await;
+        let Some(_lock) = Locked::new(table_dir(&location).join(DAY), 0o555) else {
+            return;
+        };
+        try_write(&workers, "lost").await.unwrap_err();
+    }
+    // Requested and never completed: what a writer killed mid-commit leaves behind.
+    assert_eq!(timeline(&location, ".commit.requested"), 2);
+    assert_eq!(timeline(&location, ".commit"), 1);
+
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    assert_eq!(span_ids(&writer).await, ["a"]);
+    try_write(&workers, "b").await.unwrap();
+    assert_eq!(span_ids(&writer).await, ["a", "b"]);
+    assert_eq!(timeline(&location, ".rollback"), 1);
+    assert_eq!(timeline(&location, ".commit.requested"), 2);
+}
+
+/// Storage fails on every third round of concurrent writes: exactly the acked spans are stored.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn no_acked_span_is_lost_and_no_refused_span_is_stored_across_failures() {
+    let (_dir, location) = location("noloss");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    write(&workers, vec![span("first", 0)]).await;
+    let mut acked = vec!["first".to_string()];
+    for round in 0..9 {
+        let lock = match round % 3 {
+            2 => match Locked::new(table_dir(&location).join(DAY), 0o555) {
+                Some(lock) => Some(lock),
+                None => return,
+            },
+            _ => None,
+        };
+        let writes: Vec<_> = (0..4)
+            .map(|i| {
+                let (workers, id) = (workers.clone(), format!("{round}-{i}"));
+                tokio::spawn(async move { try_write(&workers, &id).await.map(|()| id) })
+            })
+            .collect();
+        for write in writes {
+            match write.await.unwrap() {
+                Ok(id) => acked.push(id),
+                Err(error) => assert!(lock.is_some(), "round {round}: {error}"),
+            }
+        }
+    }
+    acked.sort();
+    assert_eq!(acked.len(), 1 + 6 * 4);
+    assert_eq!(span_ids(&writer).await, acked);
+    assert_eq!(workers.buffered_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_still_commits_its_spans_and_frees_its_bytes() {
+    let (_dir, location) = location("dropped");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    {
+        let mut request = Box::pin(try_write(&workers, "a"));
+        assert!(futures::poll!(&mut request).is_pending());
+    }
+    workers.drain().await.unwrap();
+    assert_eq!(span_ids(&writer).await, ["a"]);
+    assert_eq!(workers.buffered_bytes(), 0);
 }
 
 #[cfg(unix)]

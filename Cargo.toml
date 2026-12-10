@@ -36,8 +36,8 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
-# Apache Hudi as a table format for the writer, through hudi-rs. Off by default: hudi-core
-# builds Lance's protobuf code, which needs `protoc`.
+# Apache Hudi as a table format for the writer, through hudi-rs. Off by default: it adds a
+# second arrow and parquet, and Lance, to the build.
 hudi = ["dep:hudi-core", "dep:arrow59", "arrow/ffi"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
@@ -101,7 +101,7 @@ reqsign-aws-v4 = "3.3"
 # Hudi table format. hudi-core is on arrow 59 and the rest of the tree on 58 (iceberg 0.11,
 # duckdb); src/writer/hudi/arrow_bridge.rs hands batches across. No default features: they
 # bundle RocksDB, which only merge-on-read spilling uses.
-hudi-core = { version = "0.7.0-rc.1", default-features = false, optional = true }
+hudi-core = { version = "=0.7.0-rc.1", default-features = false, optional = true }
 arrow59 = { package = "arrow", version = "59.2", default-features = false, features = ["ffi"], optional = true }
 
 # Already in the tree via object_store/arrow; direct so multipart parts can be

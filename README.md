@@ -145,6 +145,13 @@ spurdb start-server --storage-path s3://my-bucket/spurdb
 
 **Separate writer and query service.** `--services writer` runs writes only, and `--services query_service` runs the query service with the UI. Both processes need the same storage path and catalog. See [server modes](docs/configurations.md#server-modes).
 
+**Apache Hudi tables.** A SpurDB built with the `hudi` feature can store the trace table as an [Apache Hudi](https://hudi.apache.org) table, written natively through [hudi-rs](https://github.com/apache/hudi-rs) with no JVM. The query service and the UI do not read Hudi tables, so run the writer alone and query the table with a Hudi reader such as Spark or hudi-rs. See [Hudi table](docs/configurations.md#hudi-table) for the table's settings and limits.
+
+```bash
+cargo install spurdb --locked --features hudi
+SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path ./spurdb-data
+```
+
 **Ports already in use.** If a port is taken, for example by an OpenTelemetry Collector on `4318`, the server exits with `Address already in use`. Stop the other process, or move SpurDB's listeners by prefixing the start command with new addresses from the table above. Then use the new ports in the other commands: `--url` for `load-sample-traces`, the `grpc://` address in the SQL examples, and the UI address in the browser. For example, to move the writer:
 
 ```bash
@@ -437,14 +444,15 @@ To store tables in object storage, replace the default command with `start-serve
 
 - **No authentication.** The write endpoint, the SQL endpoint and the UI need no credentials, and every caller can read every trace. Restrict who can reach them at the network; see [access](docs/configurations.md#access).
 - **Traces only.** SpurDB answers OTLP metrics and logs exports with `501`, and it has no OTLP/gRPC listener.
-- **No compaction.** SpurDB does not yet compact the files it writes: each flush adds new Parquet files, so a long-lived Iceberg table needs periodic compaction by an engine with Iceberg maintenance support, such as Spark.
+- **No compaction.** SpurDB does not yet compact the files it writes: each flush adds new Parquet files, so a long-lived Iceberg table needs periodic compaction by an engine with Iceberg maintenance support, such as Spark. A Hudi table likewise needs its table services run from another engine.
+- **Hudi tables are write-only.** The query service and the UI do not read a table written with `SPURDB_TABLE_FORMAT=hudi`, a Hudi table takes one writer, and the released binaries and images do not include the `hudi` feature. See [Hudi table](docs/configurations.md#hudi-table).
 - **Read-only SQL.** The query service accepts `SELECT` and `EXPLAIN` with a fixed set of functions.
 - **Some OTLP fields are not stored**, including span links and span kind. See [trace table attributes](docs/storage-and-data-models.md#trace-table-attributes).
 
 ## Docs
 
 - [configurations.md](docs/configurations.md): service configuration reference
-- [storage-and-data-models.md](docs/storage-and-data-models.md): where traces are stored (Iceberg or Parquet, catalogs, partitions), traces and spans, the trace table columns and attribute mappings
+- [storage-and-data-models.md](docs/storage-and-data-models.md): where traces are stored (Iceberg, Parquet or Hudi, catalogs, partitions), traces and spans, the trace table columns and attribute mappings
 - [benchmarks.md](docs/benchmarks.md): writer and query results, setup and methodology
 
 ## Contributing
