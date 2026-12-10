@@ -38,9 +38,9 @@ spec:
           # Build from this repo: docker build --target runtime -t spurdb .
           image: spurdb:latest
           imagePullPolicy: IfNotPresent
-          # /data is an emptyDir (lost with the pod). For durable output use s3://bucket/prefix, gs://...
-          # or az://... (docs/configurations.md). With spurdb-query-service.yaml, both must use the same
-          # storage path and catalog.
+          # /data is an emptyDir (lost with the pod). For durable output use s3://bucket/prefix or gs://...
+          # and name a catalog below. With spurdb-query-service.yaml, both must use the same storage path
+          # and catalog.
           args: ["start-server", "--storage-path", "/data", "--services", "writer"]
           ports:
             - name: otlp-http
@@ -48,6 +48,11 @@ spec:
           env:
             - name: SPURDB_LOG_FORMAT
               value: json
+            # With object storage the default SQLite catalog is /data/spurdb-catalog.db: pod-local, and
+            # lost with an emptyDir while the data files remain. Mount a persistent volume at /data, or
+            # use glue, or rest with SPURDB_ICEBERG_CATALOG_URI (docs/configurations.md).
+            # - name: SPURDB_ICEBERG_CATALOG
+            #   value: glue
             # S3 without IRSA: standard AWS env, e.g. AWS_REGION plus keys from a Secret.
             # - name: AWS_REGION
             #   value: us-east-1

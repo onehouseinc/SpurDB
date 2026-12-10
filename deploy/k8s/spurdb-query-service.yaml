@@ -47,6 +47,10 @@ spec:
           env:
             - name: SPURDB_LOG_FORMAT
               value: json
+            # Name the writer's catalog: the default SQLite file is pod-local, so this pod would not see
+            # the writer's table. Use glue, or rest with SPURDB_ICEBERG_CATALOG_URI.
+            # - name: SPURDB_ICEBERG_CATALOG
+            #   value: glue
             # - name: AWS_REGION
             #   value: us-east-1
           # For Iceberg, start the writer first so the table exists.

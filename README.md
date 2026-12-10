@@ -414,11 +414,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### Deploy with Docker
 
-The repository's `Dockerfile` builds one image that contains the writer, the query service and the UI. No image is published yet, so build it from a checkout:
+The repository's `Dockerfile` builds one image that contains the writer, the query service and the UI. No image is published yet, so build it from a checkout. The build installs the released `spurdb` binary from PyPI and compiles nothing:
 
 ```bash
 docker build --target runtime -t spurdb .
 ```
+
+To build an image of the code in the checkout instead, which compiles SpurDB as in [Build from source](#build-from-source), add `-f Dockerfile.source`.
 
 Run it with the three service ports published and a volume for the tables. The image's default command is `spurdb start-server --storage-path /data`. It runs as a non-root user (UID `10001`), keeps the query cache in `/tmp/spurdb-read-cache`, and has a health check on `/health`. It also exposes the operations ports `9464` and `9465`.
 
@@ -426,7 +428,7 @@ Run it with the three service ports published and a volume for the tables. The i
 docker run --rm -p 4318:4318 -p 8815:8815 -p 8080:8080 -v spurdb-data:/data spurdb
 ```
 
-To store tables in object storage, replace the default command with `start-server --storage-path s3://my-bucket/spurdb`, pass the storage credentials to the container, and configure the Iceberg catalog: AWS Glue, a REST catalog, or a SQLite file on a mounted volume set with `SPURDB_ICEBERG_CATALOG_URI`. The default SQLite catalog file would otherwise be created inside the container's filesystem and lost with the container. See [Iceberg catalog and commits](docs/configurations.md#iceberg-catalog-and-commits).
+To store tables in object storage, replace the default command with `start-server --storage-path s3://my-bucket/spurdb`, pass the storage credentials to the container, and configure the Iceberg catalog: AWS Glue, a REST catalog, or a SQLite file on a mounted volume set with `SPURDB_ICEBERG_CATALOG_URI`. Without one, the default SQLite catalog file is `/data/spurdb-catalog.db` in the container, so mount a volume at `/data`: if that file is lost, the data files in the bucket are no longer in any table. See [Iceberg catalog and commits](docs/configurations.md#iceberg-catalog-and-commits).
 
 **Kubernetes.** The manifests in `deploy/k8s/` use the same image: `spurdb.yaml` runs all services in one pod, and `spurdb-writer.yaml` with `spurdb-query-service.yaml` run the writer and the query service as separate deployments on shared storage and a shared catalog. See [Kubernetes manifests](docs/configurations.md#kubernetes-manifests). SpurDB has no authentication, so restrict access with a NetworkPolicy or a private Service.
 

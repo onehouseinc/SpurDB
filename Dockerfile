@@ -2,84 +2,38 @@
 # Copyright 2026 Onehouse, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-# One runtime target, `runtime`: spurdb for deployment (the last stage, so
-# the untargeted default).
+# Installs the released spurdb binary from PyPI, the one `pip install spurdb` gets, so the
+# build compiles nothing. To build from this checkout instead, use Dockerfile.source.
 #
-# Base images are pinned by digest (resolved 2026-11-17). Update the digest when bumping a tag.
+# Base images are pinned by digest (python resolved 2026-12-10, debian 2026-11-17). Update
+# the digest when bumping a tag.
 
-# bookworm explicitly, matching the runtime base. The default rust:1.92-slim is
-# trixie (glibc 2.38+), which produces a binary that cannot run on bookworm's
-# glibc 2.36 — the image builds fine and then fails at exec.
-FROM rust:1.98-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS build
-WORKDIR /src
+# The release this image ships. Keep it equal to the Cargo.toml version (tests/dockerfile.rs).
+ARG SPURDB_VERSION=0.1.0
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends pkg-config libssl-dev git ca-certificates cmake make g++ libclang-dev \
- && rm -rf /var/lib/apt/lists/*
-
-# Dependency layer: manifests first, so editing source does not rebuild every
-# crate. The stub server exists only to make `cargo build` compile its deps.
-# rust-toolchain.toml is copied with the manifests so cargo resolves the pinned
-# toolchain during the dependency layer, not partway through the real build.
-# .cargo/config.toml carries the rustflags, so it must be here before any build.
-COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
-COPY .cargo ./.cargo
-RUN mkdir -p src/bin \
- && echo '' > src/lib.rs \
- && echo 'fn main() {}' > src/bin/spurdb.rs \
- && cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc \
- && rm -rf src
-
-COPY src ./src
-# Touch so cargo does not reuse the stub artifacts above.
-RUN touch src/lib.rs src/bin/spurdb.rs
-
-# ── dashboard-build: the trace explorer's frontend ─────────────────────────────────
-# Node 24: Node 20 is past end of life, and Vite 8 needs >= 20.19.
-FROM node:24.22.1-slim@sha256:be8204d4bd327363357f532187b752ff62759c31bedf98e9e18fc08c9cbd605c AS dashboard-build
-WORKDIR /dashboard
-COPY dashboard/package.json dashboard/package-lock.json ./
-RUN npm ci
-COPY dashboard ./
-RUN npm run build
-
-# ── server-build: all services with the frontend embedded ────────────────────────────
-FROM build AS server-build
-# rust-embed reads dashboard/dist at compile time; without it the binary serves a "not built" page.
-COPY --from=dashboard-build /dashboard/dist ./dashboard/dist
-RUN cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc
-
-# ── licenses: THIRD-PARTY-LICENSES for every binary in the image ────────────
-FROM build AS licenses
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl jq python3 \
- && rm -rf /var/lib/apt/lists/*
-COPY about.toml about.hbs ./
-COPY scripts/licenses ./scripts/licenses
-COPY licenses ./licenses
-COPY --from=dashboard-build /dashboard/dist/THIRD-PARTY-LICENSES.txt ./dashboard-licenses.txt
-RUN bash scripts/licenses/install-tools.sh /usr/local/bin \
- && bash scripts/licenses/generate.sh /THIRD-PARTY-LICENSES dashboard-licenses.txt
+# ── wheel: fetches the binary and its license files; Python stays out of the runtime ──
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3 AS wheel
+ARG SPURDB_VERSION
+RUN python -m venv /venv \
+ && /venv/bin/pip install --no-cache-dir "spurdb==${SPURDB_VERSION}" \
+ && mv /venv/lib/python3.13/site-packages/spurdb-*.dist-info/licenses /licenses
 
 # ── runtime-base: the base of `runtime` (last stage) ─────────────────────────
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime-base
 
-# Build metadata; optional --build-arg, defaults keep a plain local build working.
-ARG VERSION=dev
-ARG GIT_SHA=unknown
+ARG SPURDB_VERSION
+# Build metadata; optional --build-arg.
 ARG BUILD_DATE=unknown
 
 LABEL org.opencontainers.image.title="spurdb" \
       org.opencontainers.image.description="OTLP trace writes to Parquet and Iceberg, with an ADBC query endpoint" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.version="${SPURDB_VERSION}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-# Apache-2.0 4(a) and 4(d): a distributed image carries the license and NOTICE.
-COPY LICENSE.txt NOTICE /usr/share/doc/spurdb/
-# Notices of the statically linked dependencies (MIT, BSD, ISC, ... and the UI bundle).
-COPY --from=licenses /THIRD-PARTY-LICENSES /usr/share/doc/spurdb/
+# Apache-2.0 4(a) and 4(d): a distributed image carries the license and NOTICE. The wheel
+# ships them with the notices of the statically linked dependencies and the UI bundle.
+COPY --from=wheel /licenses/ /usr/share/doc/spurdb/
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -87,12 +41,14 @@ RUN apt-get update \
  && useradd --system --uid 10001 --no-create-home spurdb \
  && install -d -o 10001 -g 10001 /data
 
-COPY --from=server-build /src/target/release/spurdb /usr/local/bin/spurdb
+COPY --from=wheel /venv/bin/spurdb /usr/local/bin/spurdb
 # DuckDB extensions and query spill files need a writable directory.
 ENV HOME=/tmp \
     SPURDB_QUERY_CACHE_DIR=/tmp/spurdb-read-cache
 
 USER 10001
+# With an object-store path the default SQLite catalog file goes in the working directory.
+WORKDIR /data
 EXPOSE 4318 8815 8080 9464 9465
 
 # /health needs no credentials, so it is usable as a probe. Docker's HEALTHCHECK
