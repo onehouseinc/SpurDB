@@ -1,0 +1,26 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Feature request
+description: A change or addition to SpurDB.
+labels: [feature]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change you suggest. Note any interaction with the design invariants in AGENTS.md.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds or other approaches you considered.

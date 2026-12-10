@@ -1,0 +1,50 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Bug report
+description: Something in SpurDB behaves incorrectly.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence of commands or requests that shows the problem.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release version, or the commit you built from.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - spurdb start-server (write)
+        - spurdb start-server (Flight SQL)
+        - spurdb start-server (dashboard)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS or container, enabled services (`--services`), storage (`--storage-path`, `SPURDB_TABLE_FORMAT`), Iceberg catalog if any, and object store.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines. Remove secrets and keys first.
+      render: text
