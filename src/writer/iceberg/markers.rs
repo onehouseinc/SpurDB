@@ -131,7 +131,7 @@ fn marker_path(table_location: &str, data_file_path: &str) -> String {
         "{}/{}/{}",
         table_location.trim_end_matches('/'),
         MARKER_DIR,
-        marker_name(data_file_path)
+        marker_name(table_location, data_file_path)
     )
 }
 
@@ -150,8 +150,13 @@ async fn write_marker_body(
     Ok(())
 }
 
-fn marker_name(data_file_path: &str) -> String {
-    format!("{}.marker", data_file_path.replace(['/', ':'], "_"))
+/// Named by the path under `data/`: a name holding the whole path passes the 255-byte filesystem limit.
+fn marker_name(table_location: &str, data_file_path: &str) -> String {
+    let data_dir = format!("{}/data/", table_location.trim_end_matches('/'));
+    let file = data_file_path
+        .strip_prefix(&data_dir)
+        .unwrap_or(data_file_path);
+    format!("{}.marker", file.replace(['/', ':'], "_"))
 }
 
 /// Call after the commit. Best effort: a leftover marker costs a duplicate attempt.
@@ -676,12 +681,31 @@ mod tests {
 
     #[test]
     fn marker_names_are_flat_and_distinct() {
-        let a = marker_name("s3://b/tbl/data/00000-1-abc.parquet");
-        let b = marker_name("s3://b/tbl/data/00001-1-abc.parquet");
+        let a = marker_name("s3://b/tbl", "s3://b/tbl/data/00000-1-abc.parquet");
+        let b = marker_name("s3://b/tbl", "s3://b/tbl/data/00001-1-abc.parquet");
         assert!(!a.contains('/'), "marker name must not nest: {a}");
         assert!(!a.contains(':'), "marker name must not carry a scheme: {a}");
         assert_ne!(a, b, "two data files must not share a marker");
         assert!(a.ends_with(".marker"));
+    }
+
+    #[test]
+    fn marker_names_do_not_grow_with_the_table_location() {
+        let table = format!("file:///{}tbl", "nested/".repeat(60));
+        let name = marker_name(&table, &format!("{table}/data/day=1/traces-0.parquet"));
+        assert_eq!(name, "day=1_traces-0.parquet.marker");
+        let slash = marker_name(
+            &format!("{table}/"),
+            &format!("{table}/data/day=1/traces-0.parquet"),
+        );
+        assert_eq!(name, slash, "a trailing slash on the location");
+    }
+
+    #[test]
+    fn one_file_name_in_two_partitions_gets_two_markers() {
+        let a = marker_name("s3://b/tbl", "s3://b/tbl/data/day=1/traces-0.parquet");
+        let b = marker_name("s3://b/tbl", "s3://b/tbl/data/day=2/traces-0.parquet");
+        assert_ne!(a, b);
     }
 
     #[test]
