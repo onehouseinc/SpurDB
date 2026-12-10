@@ -58,8 +58,10 @@ jobs:
       - name: Prebuilt DuckDB
         run: bash scripts/duckdb-prebuilt.sh "$RUNNER_TEMP/duckdb" >> "$GITHUB_ENV"
 
+      # --allow-dirty: the crate ships dashboard/dist, which git ignores, and cargo counts an
+      # ignored file it packages as uncommitted. The checkout is fresh, so nothing else differs.
       - name: cargo publish (dry run)
-        run: cargo publish --dry-run --locked --no-default-features --features duckdb-engine,dashboard
+        run: cargo publish --dry-run --locked --allow-dirty --no-default-features --features duckdb-engine,dashboard
 
   publish:
     name: publish to crates.io
@@ -95,4 +97,4 @@ jobs:
       - name: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked --no-verify
+        run: cargo publish --locked --allow-dirty --no-verify
