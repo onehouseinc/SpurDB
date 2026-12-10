@@ -16,3 +16,14 @@ duckdb duckdb/third_party/zstd/* licensed under both the BSD-style license .* an
 duckdb duckdb/third_party/mbedtls/* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
 # miniz: a public-domain dedication "for any purpose, commercial or non-commercial".
 duckdb duckdb/third_party/miniz/miniz.cpp for any purpose, commercial or non-commercial
+# lz4, linked only with the `hudi` feature: lz4-sys builds only liblz4/lib, which is
+# BSD-2-Clause. The build and fuzz helpers are BSD-style OR GPL-2.0 (BSD taken), and the
+# command-line programs are GPL-2.0-or-later and are not built.
+lz4-sys liblz4/build/meson/GetLz4LibraryVersion.py licensed under both the BSD-style license .* and the GPLv2
+lz4-sys liblz4/ossfuzz/fuzz_helpers.h licensed under both the BSD-style license .* and the GPLv2
+lz4-sys liblz4/programs/* GNU General Public License|GPL ?v2
+# xz, linked only with the `hudi` feature: liblzma-sys builds only xz/src/liblzma and three
+# xz/src/common files, which are 0BSD. The getopt copy for the xz command-line tool
+# (LGPL-2.1-or-later) and scanlzma (GPL-2.0-or-later) are not built.
+liblzma-sys xz/lib/getopt* LGPL-2.1-or-later|GNU Lesser General Public
+liblzma-sys xz/extra/scanlzma/scanlzma.c GPL-2.0-or-later|GNU General Public License
