@@ -41,6 +41,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # release.yml refuses a tag that differs from the Cargo.toml version; without the same
+      # check here PyPI could get a version the GitHub Release does not have.
+      - name: tag matches the Cargo.toml version
+        if: github.event_name == 'push'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2; exit 1; }
+
       # The setup steps mirror .github/build-setup.yml, which the binary release uses.
       - name: free disk
         if: runner.os == 'Linux'
