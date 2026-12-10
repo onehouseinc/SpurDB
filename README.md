@@ -57,10 +57,11 @@ With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed, d
 cargo binstall spurdb
 ```
 
-**2. Start the server** in the background. It accepts OpenTelemetry traces on port `4318`, serves SQL on port `8815` and the UI on port `8080`, and stores traces as an Iceberg table under `./spurdb-data`:
+**2. Start the server** in the background. It accepts OpenTelemetry traces on port `4318`, serves SQL on port `8815` and the UI on port `8080`, and stores traces as an Iceberg table under `./spurdb-data`. The `sleep` gives it a few seconds to start listening before the next step:
 
 ```bash
 spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
+sleep 5
 ```
 
 **3. Load 100 sample agent traces.**
