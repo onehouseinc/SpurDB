@@ -1,0 +1,126 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+name: python release
+
+# Builds the wheels behind `pip install spurdb`: the release binary, one wheel per platform.
+# A manual run uploads them to TestPyPI; a version tag uploads them to PyPI. Both use PyPI
+# Trusted Publishing, so the repository holds no upload token.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-14
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      # Sets the wheel's macOS tag and the C++ build's minimum version together.
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # The setup steps mirror .github/build-setup.yml, which the binary release uses.
+      - name: free disk
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      # spurdb embeds dashboard/dist, so npm runs before cargo.
+      - name: build dashboard
+        run: cd dashboard && npm ci && npm run build
+
+      - name: install license tools
+        run: bash scripts/licenses/install-tools.sh "$HOME/.cargo/bin"
+
+      - name: check release licenses and collect notices
+        run: bash scripts/licenses/release.sh LICENSE.third-party dashboard/dist/THIRD-PARTY-LICENSES.txt "${{ matrix.target }}"
+
+      # manylinux_2_28 builds against glibc 2.28, so the wheel installs on older distributions
+      # than the runner's own glibc would allow. Features and profile come from pyproject.toml.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.16.0
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --out dist
+
+      - name: wheel carries the license files
+        run: |
+          for name in LICENSE.txt NOTICE LICENSE.third-party LICENSE.rust-standard-library.html; do
+            unzip -l dist/*.whl | grep -q "licenses/$name\$" || { echo "wheel is missing $name" >&2; exit 1; }
+          done
+
+      - name: installed wheel runs
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/venv/bin/spurdb" --help
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # TestPyPI never accepts the same version twice, so a repeated trial run keeps the first upload.
+  publish-testpypi:
+    name: publish to TestPyPI
+    if: github.event_name == 'workflow_dispatch'
+    needs: wheels
+    runs-on: ubuntu-22.04
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+
+  publish-pypi:
+    name: publish to PyPI
+    if: github.event_name == 'push'
+    needs: wheels
+    runs-on: ubuntu-22.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
