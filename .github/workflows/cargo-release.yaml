@@ -1,0 +1,100 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+name: cargo release
+
+# Publishes the crate to crates.io, where `cargo binstall spurdb` and `cargo install spurdb`
+# look it up. Only a manual run with `publish` ticked uploads, and only from the release tag,
+# so crates.io and the GitHub Release name the same commit. Any other run is a dry run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to crates.io; leave off for a dry run
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/cargo-release.yaml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # Packages the crate and compiles the packaged copy, which proves the files listed in
+  # Cargo.toml's `include` are enough to build the server.
+  package:
+    name: package · dry run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable as of 2026-05-12
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      # The crate ships dashboard/dist, so npm runs before cargo.
+      - name: build dashboard
+        run: cd dashboard && npm ci && npm run build
+
+      # The release builds already compile DuckDB from source; linking the prebuilt library
+      # here checks the packaged files in minutes.
+      - name: Prebuilt DuckDB
+        run: bash scripts/duckdb-prebuilt.sh "$RUNNER_TEMP/duckdb" >> "$GITHUB_ENV"
+
+      # --allow-dirty: the crate ships dashboard/dist, which git ignores, and cargo counts an
+      # ignored file it packages as uncommitted. The checkout is fresh, so nothing else differs.
+      - name: cargo publish (dry run)
+        run: cargo publish --dry-run --locked --allow-dirty --no-default-features --features duckdb-engine,dashboard
+
+  publish:
+    name: publish to crates.io
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: package
+    runs-on: ubuntu-22.04
+    environment: crates-io
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # A crates.io version is permanent, and binstall downloads from the release of the same name.
+      - name: run is on the release tag
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" = "v$version" ] \
+            || { echo "run this on tag v$version, not $GITHUB_REF_TYPE $GITHUB_REF_NAME" >&2; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable as of 2026-05-12
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: build dashboard
+        run: cd dashboard && npm ci && npm run build
+
+      # The package job compiled this same commit's package.
+      - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked --allow-dirty --no-verify
