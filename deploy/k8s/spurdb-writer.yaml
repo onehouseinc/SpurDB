@@ -48,9 +48,9 @@ spec:
           env:
             - name: SPURDB_LOG_FORMAT
               value: json
-            # Object storage needs a catalog named here: the default SQLite file goes in the working
-            # directory, which this image cannot write, and would be pod-local. Use glue, or rest with
-            # SPURDB_ICEBERG_CATALOG_URI (docs/configurations.md#iceberg-catalog-and-commits).
+            # With object storage the default SQLite catalog is /data/spurdb-catalog.db: pod-local, and
+            # lost with an emptyDir while the data files remain. Mount a persistent volume at /data, or
+            # use glue, or rest with SPURDB_ICEBERG_CATALOG_URI (docs/configurations.md).
             # - name: SPURDB_ICEBERG_CATALOG
             #   value: glue
             # S3 without IRSA: standard AWS env, e.g. AWS_REGION plus keys from a Secret.
