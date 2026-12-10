@@ -1,0 +1,49 @@
+/* Copyright 2026 Onehouse, Inc. */
+/* SPDX-License-Identifier: Apache-2.0 */
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+.tile,
+.chart {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-muted);
+}
+.label {
+  margin: 0 0 6px;
+  font-size: var(--fs-s);
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.value {
+  font-size: 22px;
+  font-weight: 600;
+}
+.charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 10px;
+}
+.err {
+  color: var(--danger);
+  font-size: var(--fs-s);
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-s);
+}
+.table th,
+.table td {
+  text-align: left;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.table .num {
+  text-align: right;
+}
