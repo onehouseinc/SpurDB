@@ -1,0 +1,323 @@
+// Copyright 2026 Onehouse, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Golden fixture: an OTLP span and the row `convert` must produce from it.
+
+use spurdb::writer::convert::{convert, trace_root_id};
+use spurdb::writer::otlp::{AnyValue, Span};
+use spurdb::writer::sink::{Table, Value};
+
+const TRACE: &str = "9f36cbb09e1e0d3dc63e363a6c9a5f1e";
+const SPAN: &str = "b7ad6b7169203331";
+fn doc_example_span() -> Span {
+    let attrs: Vec<(&str, AnyValue)> = vec![
+        ("gen_ai.request.model", AnyValue::Str("gpt-4o".into())),
+        ("gen_ai.usage.input_tokens", AnyValue::Str("12".into())),
+        ("gen_ai.usage.output_tokens", AnyValue::Str("9".into())),
+        ("trace.observation.type", AnyValue::Str("generation".into())),
+        (
+            "trace.observation.input",
+            AnyValue::Str(r#"[{"role":"user","content":"What is spurdb?"}]"#.into()),
+        ),
+        (
+            "trace.observation.output",
+            AnyValue::Str(r#"{"role":"assistant","content":"…"}"#.into()),
+        ),
+        (
+            "trace.observation.metadata.region",
+            AnyValue::Str("us-west".into()),
+        ),
+        ("trace.session.id", AnyValue::Str("session-99".into())),
+        ("user.id", AnyValue::Str("user-42".into())),
+    ];
+    let resource: Vec<(&str, AnyValue)> = vec![
+        ("service.name", AnyValue::Str("travel-agent".into())),
+        ("telemetry.sdk.language", AnyValue::Str("python".into())),
+    ];
+    Span {
+        trace_id: TRACE.into(),
+        span_id: SPAN.into(),
+        parent_span_id: String::new(),
+        name: "llm-call".into(),
+        start_time_unix_nano: 1_770_757_802_596_000_000,
+        end_time_unix_nano: 1_770_757_803_796_000_000,
+        attributes: attrs.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        resource_attributes: std::sync::Arc::new(
+            resource
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        ),
+        scope_name: Some("test-sdk".into()),
+        scope_version: Some("1.0".into()),
+        ..Default::default()
+    }
+}
+
+fn s(cols: &spurdb::writer::sink::Columns, k: &str) -> String {
+    match cols.get(k) {
+        Some(Value::Str(v)) => v.clone(),
+        other => panic!("{k}: expected Str, got {other:?}"),
+    }
+}
+
+#[test]
+fn trace_record_matches_doc_example() {
+    let out = convert(&doc_example_span(), 1_770_757_807_113_000);
+    let c = &out.record.columns;
+
+    assert_eq!(s(c, "trace_id"), TRACE);
+    assert_eq!(s(c, "span_id"), SPAN);
+    assert_eq!(s(c, "parent_span_id"), format!("t-{TRACE}"));
+
+    assert_eq!(s(c, "name"), "llm-call");
+    assert_eq!(s(c, "type"), "GENERATION");
+    assert_eq!(s(c, "user_id"), "user-42");
+    assert_eq!(s(c, "session_id"), "session-99");
+    assert_eq!(s(c, "provided_model_name"), "gpt-4o");
+    assert_eq!(s(c, "service_name"), "travel-agent");
+    assert_eq!(s(c, "telemetry_sdk_language"), "python");
+    assert_eq!(s(c, "scope_name"), "test-sdk");
+
+    assert_eq!(c["start_time"], Value::I64(1_770_757_802_596_000));
+    assert_eq!(c["end_time"], Value::I64(1_770_757_803_796_000));
+
+    assert_eq!(c["written_at"], Value::I64(1_770_757_807_113_000));
+
+    let Value::I64Map(usage) = &c["provided_usage_details"] else {
+        panic!("provided_usage_details missing")
+    };
+    assert_eq!(usage.get("input"), Some(&12));
+    assert_eq!(usage.get("output"), Some(&9));
+    assert_eq!(
+        usage.get("total"),
+        None,
+        "provided_* keeps the client's raw values"
+    );
+
+    let Value::I64Map(final_usage) = &c["usage_details"] else {
+        panic!("usage_details missing")
+    };
+    assert_eq!(final_usage.get("input"), Some(&12));
+    assert_eq!(final_usage.get("output"), Some(&9));
+    assert_eq!(final_usage.get("total"), Some(&21), "12 + 9, per the doc");
+
+    assert!(
+        !c.contains_key("cost_details"),
+        "this span provides no cost, so there is nothing to promote"
+    );
+    assert!(
+        !c.contains_key("usage_pricing_tier_name"),
+        "pricing tiers need a catalog"
+    );
+}
+
+#[test]
+fn payload_columns_match_doc_example() {
+    let out = convert(&doc_example_span(), 1_770_757_807_113_000);
+    let c = &out.record.columns;
+
+    assert_eq!(
+        s(c, "input"),
+        r#"[{"role":"user","content":"What is spurdb?"}]"#
+    );
+    assert_eq!(s(c, "output"), r#"{"role":"assistant","content":"…"}"#);
+    assert_eq!(
+        c["metadata"],
+        Value::StrMap(std::collections::BTreeMap::from([(
+            "region".into(),
+            "us-west".into()
+        )]))
+    );
+}
+
+#[test]
+fn the_record_key_is_trace_and_span() {
+    let out = convert(&doc_example_span(), 1);
+    assert_eq!(out.record.key.to_string(), format!("{TRACE}:{SPAN}"));
+    assert_eq!(out.record.table, Table::Traces);
+}
+
+#[test]
+fn conversion_is_deterministic() {
+    let span = doc_example_span();
+    let a = convert(&span, 42);
+    let b = convert(&span, 42);
+    assert_eq!(a.record.columns, b.record.columns);
+}
+
+#[test]
+fn metadata_preserves_paths_values_and_sorted_keys() {
+    let mut span = doc_example_span();
+    for (k, v) in [
+        ("trace.observation.metadata.user.plan", "pro"),
+        ("trace.observation.metadata.alpha", "first"),
+    ] {
+        span.attributes.insert(k.into(), AnyValue::Str(v.into()));
+    }
+    let out = convert(&span, 1);
+    assert_eq!(
+        out.record.columns["metadata"],
+        Value::StrMap(std::collections::BTreeMap::from([
+            ("alpha".into(), "first".into()),
+            ("region".into(), "us-west".into()),
+            ("user.plan".into(), "pro".into())
+        ]))
+    );
+    let Value::StrMap(metadata) = &out.record.columns["metadata"] else {
+        panic!("metadata map");
+    };
+    assert_eq!(
+        metadata.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["alpha", "region", "user.plan"]
+    );
+}
+
+#[test]
+fn parented_span_keeps_client_parent() {
+    let mut span = doc_example_span();
+    span.parent_span_id = "aaaaaaaaaaaaaaaa".into();
+    let out = convert(&span, 1);
+    assert_eq!(s(&out.record.columns, "parent_span_id"), "aaaaaaaaaaaaaaaa");
+    assert_eq!(out.record.columns["is_app_root"], Value::Bool(false));
+    assert_ne!(
+        s(&out.record.columns, "parent_span_id"),
+        trace_root_id(TRACE)
+    );
+}
+
+#[test]
+fn untyped_span_defaults_to_span() {
+    let mut span = doc_example_span();
+    span.attributes.remove("trace.observation.type");
+    span.attributes.remove("gen_ai.request.model");
+    let out = convert(&span, 1);
+    assert_eq!(s(&out.record.columns, "type"), "SPAN");
+}
+
+#[test]
+fn legacy_usage_keys_map_to_input_and_output() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    s.attributes
+        .insert("gen_ai.usage.prompt_tokens".into(), AnyValue::Int(12));
+    s.attributes
+        .insert("gen_ai.usage.completion_tokens".into(), AnyValue::Int(5));
+
+    let c = convert(&s, 1_000);
+    let Some(Value::I64Map(usage)) = c.record.columns.get("provided_usage_details") else {
+        panic!(
+            "provided_usage_details missing: {:?}",
+            c.record.columns.keys().collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(usage.get("input"), Some(&12), "prompt_tokens -> input");
+    assert_eq!(usage.get("output"), Some(&5), "completion_tokens -> output");
+    assert!(
+        !usage.contains_key("prompt") && !usage.contains_key("completion"),
+        "legacy names must not leak through: {usage:?}"
+    );
+}
+
+#[test]
+fn completion_start_time_accepts_rfc3339() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    s.attributes.insert(
+        "trace.observation.completion_start_time".into(),
+        AnyValue::Str("2026-08-24T12:34:56.123456Z".into()),
+    );
+
+    let c = convert(&s, 1_000);
+    let got = c.record.columns.get("completion_start_time");
+    assert!(
+        matches!(got, Some(Value::I64(_))),
+        "an ISO-8601 completion_start_time must be parsed, got {got:?}"
+    );
+}
+
+#[test]
+fn usage_map_keys_are_escaped() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    s.attributes
+        .insert(r#"gen_ai.usage.we"ird\x_tokens"#.into(), AnyValue::Int(7));
+
+    let c = convert(&s, 1_000);
+    let Some(Value::I64Map(usage)) = c.record.columns.get("provided_usage_details") else {
+        panic!("provided_usage_details missing");
+    };
+    let batches = spurdb::writer::arrow_batch::build(std::slice::from_ref(&c.record)).unwrap();
+    let col = batches[0]
+        .batch
+        .column_by_name("provided_usage_details")
+        .expect("the column is written");
+    let arr = col
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("usage maps are JSON text");
+    let json = arr.value(0);
+    serde_json::from_str::<serde_json::Value>(json)
+        .unwrap_or_else(|e| panic!("stored usage_details is not valid JSON: {e}\n{json}"));
+    assert!(!usage.is_empty());
+}
+
+#[test]
+fn conversion_borrows_existing_identity_and_scope_strings() {
+    use spurdb::common::schema::col;
+    use spurdb::writer::sink::RowOut;
+    use std::collections::{BTreeMap, HashMap};
+
+    struct BorrowCheck {
+        expected: HashMap<usize, *const u8>,
+        checked: usize,
+    }
+    impl RowOut for BorrowCheck {
+        fn set_str(&mut self, col: usize, value: &str) {
+            if let Some(pointer) = self.expected.get(&col) {
+                assert_eq!(
+                    value.as_ptr(),
+                    *pointer,
+                    "column {col} must borrow its source"
+                );
+                self.checked += 1;
+            }
+        }
+        fn set_i64(&mut self, _: usize, _: i64) {}
+        fn set_bool(&mut self, _: usize, _: bool) {}
+        fn set_str_list(&mut self, _: usize, _: Vec<String>) {}
+        fn set_str_map(&mut self, _: usize, _: BTreeMap<String, String>) {}
+        fn set_i64_map(&mut self, _: usize, _: HashMap<String, i64>) {}
+        fn set_f64_map(&mut self, _: usize, _: HashMap<String, f64>) {}
+    }
+    let mut span = doc_example_span();
+    span.parent_span_id = "parent-span".into();
+    let expected = [
+        (col::TRACE_ID, span.trace_id.as_ptr()),
+        (col::SPAN_ID, span.span_id.as_ptr()),
+        (col::PARENT_SPAN_ID, span.parent_span_id.as_ptr()),
+        (col::NAME, span.name.as_ptr()),
+        (col::SCOPE_NAME, span.scope_name.as_ref().unwrap().as_ptr()),
+        (
+            col::SCOPE_VERSION,
+            span.scope_version.as_ref().unwrap().as_ptr(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mut out = BorrowCheck {
+        expected,
+        checked: 0,
+    };
+    spurdb::writer::convert::convert_into(&span, 1_770_757_807_113_000, &mut out);
+    assert_eq!(out.checked, 6);
+}
