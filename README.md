@@ -409,11 +409,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### Deploy with Docker
 
-The repository's `Dockerfile` builds one image that contains the writer, the query service and the UI. No image is published yet, so build it from a checkout:
+The repository's `Dockerfile` builds one image that contains the writer, the query service and the UI. No image is published yet, so build it from a checkout. The build installs the released `spurdb` binary from PyPI and compiles nothing:
 
 ```bash
 docker build --target runtime -t spurdb .
 ```
+
+To build an image of the code in the checkout instead, which compiles SpurDB as in [Build from source](#build-from-source), add `-f Dockerfile.source`.
 
 Run it with the three service ports published and a volume for the tables. The image's default command is `spurdb start-server --storage-path /data`. It runs as a non-root user (UID `10001`), keeps the query cache in `/tmp/spurdb-read-cache`, and has a health check on `/health`. It also exposes the operations ports `9464` and `9465`.
 
