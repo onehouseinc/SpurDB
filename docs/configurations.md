@@ -177,7 +177,7 @@ The examples in `deploy/k8s/` all use the same image.
 | `spurdb-writer.yaml` | `--services writer` (Deployment and Service `spurdb-writer`, port 4318) | Alone, or with `spurdb-query-service.yaml` |
 | `spurdb-query-service.yaml` | `--services query_service` (Deployment and Service `spurdb-query-service`) | With `spurdb-writer.yaml` |
 
-`spurdb.yaml` and `spurdb-writer.yaml` default to a pod-local `/data` emptyDir. For a split deployment, point the writer and the query service at the same shared storage and catalog. With Iceberg, start the writer first so the table exists.
+`spurdb.yaml` and `spurdb-writer.yaml` default to a pod-local `/data` emptyDir. For a split deployment, point the writer and the query service at the same shared storage and catalog. With object storage, set `SPURDB_ICEBERG_CATALOG` to `glue` or `rest` in every manifest: the default SQLite file is local to one pod, and the image cannot write it to its default path, so the server does not start. With Iceberg, start the writer first so the table exists.
 
 ## Diagnostics
 

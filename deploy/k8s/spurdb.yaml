@@ -40,7 +40,7 @@ spec:
           imagePullPolicy: IfNotPresent
           # The image default, `spurdb start-server --storage-path /data`, runs the writer and the query
           # service (with the dashboard). /data is an emptyDir (lost with the pod); for durable output set
-          # args to ["start-server", "--storage-path", "s3://bucket/prefix"] (docs/configurations.md).
+          # args to ["start-server", "--storage-path", "s3://bucket/prefix"] and name a catalog below.
           ports:
             - name: otlp-http
               containerPort: 4318
@@ -53,6 +53,11 @@ spec:
           env:
             - name: SPURDB_LOG_FORMAT
               value: json
+            # Object storage needs a catalog named here: the default SQLite file goes in the working
+            # directory, which this image cannot write, and would be pod-local. Use glue, or rest with
+            # SPURDB_ICEBERG_CATALOG_URI (docs/configurations.md#iceberg-catalog-and-commits).
+            # - name: SPURDB_ICEBERG_CATALOG
+            #   value: glue
             # S3 without IRSA: standard AWS env, e.g. AWS_REGION plus keys from a Secret.
             # - name: AWS_REGION
             #   value: us-east-1

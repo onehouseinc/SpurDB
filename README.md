@@ -423,7 +423,7 @@ Run it with the three service ports published and a volume for the tables. The i
 docker run --rm -p 4318:4318 -p 8815:8815 -p 8080:8080 -v spurdb-data:/data spurdb
 ```
 
-To store tables in object storage, replace the default command with `start-server --storage-path s3://my-bucket/spurdb`, pass the storage credentials to the container, and configure the Iceberg catalog: AWS Glue, a REST catalog, or a SQLite file on a mounted volume set with `SPURDB_ICEBERG_CATALOG_URI`. The default SQLite catalog file would otherwise be created inside the container's filesystem and lost with the container. See [Iceberg catalog and commits](docs/configurations.md#iceberg-catalog-and-commits).
+To store tables in object storage, replace the default command with `start-server --storage-path s3://my-bucket/spurdb`, pass the storage credentials to the container, and configure the Iceberg catalog: AWS Glue, a REST catalog, or a SQLite file on a mounted volume set with `SPURDB_ICEBERG_CATALOG_URI`. Without one the server does not start: the default SQLite catalog file goes in the working directory, which the image's user cannot write. See [Iceberg catalog and commits](docs/configurations.md#iceberg-catalog-and-commits).
 
 **Kubernetes.** The manifests in `deploy/k8s/` use the same image: `spurdb.yaml` runs all services in one pod, and `spurdb-writer.yaml` with `spurdb-query-service.yaml` run the writer and the query service as separate deployments on shared storage and a shared catalog. See [Kubernetes manifests](docs/configurations.md#kubernetes-manifests). SpurDB has no authentication, so restrict access with a NetworkPolicy or a private Service.
 
