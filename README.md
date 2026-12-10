@@ -51,12 +51,10 @@ python3 -m venv spurdb-env && . spurdb-env/bin/activate
 pip install spurdb adbc-driver-flightsql pyarrow pandas
 ```
 
-Or with Cargo, using [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) to download a prebuilt binary; to compile SpurDB yourself instead, see [Build from source](#build-from-source). The remaining lines install the Python SQL client, with the same pip requirement:
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) installed, download the prebuilt SpurDB binary with one command (see [Build from source](#build-from-source) to compile it yourself):
 
 ```bash
 cargo binstall spurdb
-python3 -m venv spurdb-env && . spurdb-env/bin/activate
-pip install adbc-driver-flightsql pyarrow pandas
 ```
 
 **2. Start the server** in the background. It accepts OpenTelemetry traces on port `4318`, serves SQL on port `8815` and the UI on port `8080`, and stores traces as an Iceberg table under `./spurdb-data`:
@@ -71,7 +69,14 @@ spurdb start-server --storage-path ./spurdb-data > spurdb.log 2>&1 &
 spurdb load-sample-traces
 ```
 
-**4. Query them with SQL:**
+**4. Query them with SQL.** The pip command in step 1 already installed the Python client. If you installed SpurDB with Cargo, set up the client before running this example:
+
+```bash
+python3 -m venv spurdb-env && . spurdb-env/bin/activate
+python -m pip install adbc-driver-flightsql pyarrow pandas
+```
+
+Run the query with the environment active:
 
 ```bash
 python -W ignore -c "
@@ -400,7 +405,7 @@ npm --prefix dashboard run build
 cargo install --path . --locked
 ```
 
-**SQL client.** The [SQL examples](#query-with-sql) need the Python ADBC driver. Create the Python environment from the last two lines of the Quickstart's Cargo option, or install uv with the commands below and use the uv form of the `spurdb_sql` function. Then continue from step 2 of the [Quickstart](#quickstart). To work on SpurDB itself, see [CONTRIBUTING.md](CONTRIBUTING.md).
+**SQL client.** The [SQL examples](#query-with-sql) need the Python ADBC driver. Create the Python environment in step 4 of the [Quickstart](#quickstart), or install uv with the commands below and use the uv form of the `spurdb_sql` function. Then continue from step 2 of the [Quickstart](#quickstart). To work on SpurDB itself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
