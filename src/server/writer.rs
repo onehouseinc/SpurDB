@@ -48,6 +48,8 @@ pub async fn prepare(
             .await?
             .with_upload_limiter(uploads);
         crate::writer::workers::Workers::with_table_writer(Arc::new(writer), worker_config)?
+    } else if let Some(writer) = hudi_writer(&config).await? {
+        crate::writer::workers::Workers::with_table_writer(writer, worker_config)?
     } else {
         let table = &config.sink.table;
         // Rooted one level above the table directory, which the Parquet writer adds.
@@ -103,6 +105,24 @@ pub async fn prepare(
         writer,
         config,
     })
+}
+
+#[cfg_attr(not(feature = "hudi"), allow(unused_variables))]
+async fn hudi_writer(
+    config: &Config,
+) -> super::Result<Option<Arc<dyn crate::writer::table_writer::TableWriter>>> {
+    #[cfg(feature = "hudi")]
+    if config.sink.table.format == crate::common::config::TableFormat::Hudi {
+        let sink = &config.sink;
+        let writer = crate::writer::hudi::HudiWriter::open(
+            &sink.table,
+            sink.schema_version,
+            sink.compression,
+        )
+        .await?;
+        return Ok(Some(Arc::new(writer)));
+    }
+    Ok(None)
 }
 
 impl Writer {

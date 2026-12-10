@@ -15,6 +15,7 @@ Defaults that scale with cores or memory use the effective values, which respect
 - [Storage path](#storage-path)
 - [Trace table configs](#trace-table-configs)
 - [Iceberg catalog and commits](#iceberg-catalog-and-commits)
+- [Hudi table](#hudi-table)
 - [Writer](#writer)
 - [Query service](#query-service)
 - [Dashboard](#dashboard)
@@ -80,6 +81,7 @@ With the defaults and `--storage-path s3://my-bucket/spurdb`:
 |---|---|
 | `iceberg` (default) | `s3://my-bucket/spurdb/default_db/traces/traces_table/metadata/` and `.../data/start_time_day=<day>/`. The Iceberg namespace is `default_db` and the table is `traces_table`. SpurDB keeps its own files in `.../.spurdb/`, with recovery markers in `.spurdb/markers/` |
 | `parquet` | `s3://my-bucket/spurdb/default_db/traces/traces_table/date=<day>/traces-*.parquet` |
+| `hudi` | `s3://my-bucket/spurdb/default_db/traces/traces_table/.hoodie/` and `.../date=<day>/`. The Hudi table name is `traces_table` |
 
 Storage credentials come from the provider's standard environment variables or workload identity; see [Storage and data models](storage-and-data-models.md#credentials). Google Cloud Storage uses Application Default Credentials: a service account key file named by `GOOGLE_APPLICATION_CREDENTIALS`, the file written by `gcloud auth application-default login`, or the metadata server on Google Cloud. The query service reads `gs://` with an access token from those credentials and renews it every minute.
 
@@ -93,10 +95,10 @@ Use the same values in the writer and the query service.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SPURDB_TABLE_FORMAT` | `iceberg` | `iceberg`, or `parquet` for plain Parquet files with no catalog |
+| `SPURDB_TABLE_FORMAT` | `iceberg` | `iceberg`, `parquet` for plain Parquet files with no catalog, or `hudi` for an [Apache Hudi table](#hudi-table) |
 | `SPURDB_DATABASE_NAME` | `default_db` | Directory under the storage path and, for Iceberg, the namespace. 1 to 128 letters, digits or `_` |
 | `SPURDB_TRACE_TABLE_NAME` | `traces_table` | Table directory and, for Iceberg, the table name. 1 to 128 letters, digits or `_`. The SQL name stays `traces` |
-| `SPURDB_TRACE_TABLE_COMPRESSION` | `zstd` | Data-file compression: `zstd`, `zstd:<level>` (1 to 22), `lz4` or `none`. Dictionary encoding is always enabled |
+| `SPURDB_TRACE_TABLE_COMPRESSION` | `zstd` | Data-file compression: `zstd`, `zstd:<level>` (1 to 22), `lz4` or `none`. Dictionary encoding is always enabled. A Hudi table compresses `zstd` at level 1 and rejects `zstd:<level>` |
 | `SPURDB_TRACE_TABLE_SCHEMA_VERSION` | `V1` | Trace schema version. Only `V1` (43 columns) is supported |
 
 ## Iceberg catalog and commits
@@ -114,6 +116,34 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_ICEBERG_RECOVERY_MIN_AGE_MS` | the larger of `60000` and 3 × the commit interval | Age a marker must reach before recovery acts on it, so a commit in progress is left alone |
 | `SPURDB_ICEBERG_EXPIRE_INTERVAL_MS` | `900000` | How often the writer expires snapshots and deletes the files only they referenced. `off` disables expiry |
 | `SPURDB_ICEBERG_EXPIRE_OLDER_THAN_MS` | `86400000` | Snapshots older than this expire. The newest 10 are always kept |
+
+## Hudi table
+
+`SPURDB_TABLE_FORMAT=hudi` stores traces in an [Apache Hudi](https://hudi.apache.org) table, written natively through [hudi-rs](https://github.com/apache/hudi-rs) with no JVM. It needs a SpurDB built with the `hudi` Cargo feature, which is off in the released binaries and images; building it needs `protoc`, the Protocol Buffers compiler:
+
+```bash
+cargo install spurdb --features hudi
+```
+
+Start the writer alone. The query service does not read Hudi tables and refuses to start on one, so query the table with a Hudi reader such as Spark, Trino or hudi-rs:
+
+```bash
+SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path s3://my-bucket/spurdb
+```
+
+A write request returns `200` after the Hudi commit that contains its spans completes. The writer makes one commit at a time, and every flush that queues while a commit runs goes into the next one.
+
+| Table setting | Value |
+|---|---|
+| Table type and version | Copy-on-write, table version 9 |
+| Record key | `trace_id` and `span_id`, stored in `_hoodie_record_key` as `trace_id:<id>,span_id:<id>` |
+| Partitioning | Hive-style on `date`, the UTC day of `start_time`, as `date=<YYYY-MM-DD>/` |
+| Ordering field | `written_at`, so a Hudi merge of duplicate keys keeps the newest version |
+| Metadata table | Disabled, so readers list the files in each day's folder |
+
+Run one writer for a Hudi table. hudi-rs supports a single writer for a table, and a second one can roll back a commit the first is still writing, which loses acknowledged spans. Stop the old writer before starting its replacement, for example with a `Recreate` deployment strategy on Kubernetes.
+
+The writer appends only. It does not clean, cluster or compact the table, and it writes a span sent twice as two rows; run Hudi table services from another engine while the writer is stopped.
 
 ## Writer
 

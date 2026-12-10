@@ -34,6 +34,7 @@ The local scripts also need `git` and `curl`. Debug, release and check builds to
 | Local development stack | `jq` and `openssl` |
 | `iceberg-rest` mode of the local scripts | Docker |
 | Prebuilt DuckDB libraries and license notices | `jq` and `python3` |
+| The checks before a push and the pre-commit hook, which build the `hudi` feature | `protoc`, the Protocol Buffers compiler |
 
 Clone the repository, enable the pre-commit hook, and run the smoke test to confirm the environment works:
 
