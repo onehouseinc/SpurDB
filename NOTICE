@@ -1,0 +1,86 @@
+SpurDB
+Copyright 2026 Onehouse, Inc.
+
+This product includes software developed at Onehouse, Inc.
+(https://www.onehouse.ai/).
+
+--------------------------------------------------------------------------------
+
+Binary distributions of SpurDB (the spurdb binaries and container images)
+statically link the following Apache-2.0 libraries, whose NOTICE files require
+the attributions below. License texts of the bundled third-party
+components are in LICENSE.third-party (THIRD-PARTY-LICENSES under
+/usr/share/doc/spurdb/ in locally built images).
+
+Prebuilt archives also carry LICENSE.rust-standard-library.html from the Rust
+toolchain. It includes upstream notices for other targets, such as SGX, which
+are not part of SpurDB's macOS and Linux builds.
+
+Apache Arrow (arrow, parquet)
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This product includes software from the chronoutil crate (MIT)
+ * Copyright (c) 2020-2022 Oliver Margetts
+ * https://github.com/olliemath/chronoutil
+
+This product includes software from the compact-thrift project (Apache 2.0)
+ * Copyright Jörn Horstmann
+ * https://github.com/jhorstmann/compact-thrift
+
+Apache Arrow Object Store
+Copyright 2020-2026 The Apache Software Foundation
+
+Apache Iceberg Rust
+Copyright 2023-2026 The Apache Software Foundation
+
+Apache OpenDAL
+Copyright 2023-2026 The Apache Software Foundation
+
+Apache OpenDAL Reqsign
+Copyright 2025-2026 The Apache Software Foundation
+
+Apache Avro
+Copyright 2010-2025 The Apache Software Foundation
+
+The initial implementation of the Apache Avro Rust SDK has been
+developed by Flavien Raynaud (https://github.com/flavray/avro-rs)
+and donated to the Apache Avro project in 2020.
+
+Apache Thrift (thrift)
+Copyright (C) 2006 - 2019, The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+AWS SDK for Rust and smithy-rs (aws-* crates)
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+AWS Libcrypto for Rust (aws-lc-rs)
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+Based on ring
+Copyright Brian Smith
+
+Datadog sketches-go (ported by the sketches-ddsketch crate)
+Copyright 2021 Datadog, Inc.
+
+This product includes software developed at Datadog (https://www.datadoghq.com/).
+
+DuckDB, compiled into spurdb, bundles these Apache-2.0 components:
+
+Apache Arrow nanoarrow
+Copyright 2023 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+t-digest (third_party/tdigest)
+The Java version of the t-digest was originally authored by Ted Dunning
+
+A number of small but very helpful changes have been contributed by Adrien Grand (https://github.com/jpountz) to the Java version.
+
+The C++ version herein is a derivative of the Java version.  It was written by Derrick R. Burns (https:://github.com/derrickburns).
+The main modifications are 1) higher performance multi- t-digest merging and 2) faster quantile() and cdf() computation.

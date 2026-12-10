@@ -1,0 +1,18 @@
+# Source files whose notices mention copyleft or restrictive terms, reviewed and accepted.
+# scripts/licenses/source-notices.py fails on any other such file, and on a file under these
+# paths whose notice lacks the reviewed wording (a copyleft-only file added there later).
+#
+# <crate, or duckdb for its bundled sources> <path glob> <regex the notice must match>
+
+# jitterentropy: BSD-3-Clause OR GPL-2.0; AWS-LC elects BSD-3-Clause.
+aws-lc-sys aws-lc/third_party/jitterentropy/* ALTERNATIVELY, this product may be distributed under the terms of the GNU General Public License
+# 32-bit ARM only (not built for the release targets); an extra grant on top of its
+# OpenSSL Apache-2.0 header.
+aws-lc-sys aws-lc/crypto/fipsmodule/aes/asm/bsaes-armv7.pl Permission to use under GPL terms is granted
+# zstd: BSD-3-Clause OR GPL-2.0; BSD-3-Clause taken.
+zstd-sys zstd/* licensed under both the BSD-style license .* and the GPLv2
+duckdb duckdb/third_party/zstd/* licensed under both the BSD-style license .* and the GPLv2
+# Mbed TLS: Apache-2.0 OR GPL-2.0-or-later; Apache-2.0 taken.
+duckdb duckdb/third_party/mbedtls/* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
+# miniz: a public-domain dedication "for any purpose, commercial or non-commercial".
+duckdb duckdb/third_party/miniz/miniz.cpp for any purpose, commercial or non-commercial

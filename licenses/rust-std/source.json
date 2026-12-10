@@ -1,0 +1,10 @@
+{
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "crates": [
+    "addr2line 0.25.1",
+    "object 0.37.3",
+    "miniz_oxide 0.8.9",
+    "adler2 2.0.1",
+    "compiler_builtins libm (library/compiler-builtins/libm)"
+  ]
+}
