@@ -8,6 +8,8 @@ pub mod committer;
 pub mod convert;
 pub mod decoder;
 pub mod endpoint;
+#[cfg(feature = "hudi")]
+pub mod hudi;
 pub mod iceberg;
 pub mod local_storage;
 pub mod object_storage;
