@@ -1,0 +1,28 @@
+{{!-- Copyright 2026 Onehouse, Inc. --}}
+{{!-- SPDX-License-Identifier: Apache-2.0 --}}
+THIRD-PARTY SOFTWARE LICENSES
+
+SpurDB is licensed under the Apache License 2.0 (LICENSE.txt); see NOTICE for
+attributions. The spurdb binaries statically link the Rust crates listed below,
+grouped by license with the full license text of each.
+
+{{#each overview}}
+{{count}}  {{{name}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} {{crate.repository}}{{/if}}
+  Source: https://crates.io/crates/{{crate.name}}/{{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
+{{!-- For generate.sh, which removes these lines: licenses printed from the SPDX template. --~}}
+{{#each licenses}}{{#unless source_path}}@@template {{id}}{{#each used_by}} {{crate.name}}@{{crate.version}}{{/each}}
+{{/unless}}{{/each}}
