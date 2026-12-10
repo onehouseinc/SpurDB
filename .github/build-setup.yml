@@ -1,0 +1,20 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+- name: free disk
+  if: runner.os == 'Linux'
+  run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+- name: setup node
+  uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+  with:
+    node-version: 24.22.1
+    cache: npm
+    cache-dependency-path: dashboard/package-lock.json
+- name: build dashboard
+  run: cd dashboard && npm ci && npm run build
+- name: install license tools
+  run: bash scripts/licenses/install-tools.sh "$HOME/.cargo/bin"
+- name: check release licenses and collect notices
+  env:
+    RELEASE_TARGETS: ${{ join(matrix.targets, ' ') }}
+  run: bash scripts/licenses/release.sh LICENSE.third-party dashboard/dist/THIRD-PARTY-LICENSES.txt $RELEASE_TARGETS

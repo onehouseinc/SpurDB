@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs ci.yml's cargo gates plus a no-duckdb `read` check, so a red CI is not the first
+# time you hear about a lint. Features come from ci.yml SINK_FEATURES.
+# SPURDB_HOOK_SKIP_DUCKDB=1  skip the duckdb-engine,dashboard gates (CI covers them)
+#
+# The toolchain comes from rust-toolchain.toml, which is the other half of this:
+# an unpinned local toolchain runs a different clippy than CI and passes code CI
+# rejects. Hook without the pin gives false confidence.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# Skip deliberately:      git commit --no-verify
+set -uo pipefail
+
+# Only gate Rust changes. A docs-only commit should not pay a compile.
+if ! git diff --cached --name-only | grep -qE '\.rs$|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$'; then
+  exit 0
+fi
+
+features=$(sed -n 's/^[[:space:]]*SINK_FEATURES:[[:space:]]*//p' .github/workflows/ci.yml 2>/dev/null | head -1 | sed -E 's/[[:space:]]+#.*//; s/^["'"'"']//; s/["'"'"']$//')
+[ -n "$features" ] || { echo "pre-commit: SINK_FEATURES not found in .github/workflows/ci.yml" >&2; exit 1; }
+
+fail=0
+run() {
+  local name="$1"; shift
+  printf 'pre-commit: %s ... ' "$name"
+  if out=$("$@" 2>&1); then
+    echo ok
+  else
+    echo FAILED
+    echo "$out" | tail -30
+    fail=1
+  fi
+}
+
+# fmt first: it is the cheapest, and a fmt failure is auto-fixable.
+run "cargo fmt"    cargo fmt --all --check
+run "cargo clippy --no-default-features" cargo clippy --no-default-features --all-targets --features "$features" -- -D warnings
+run "read w/o duckdb" cargo check --no-default-features --lib --features read
+run "cargo test --no-default-features"   cargo test --no-default-features --features "$features"
+if [ "${SPURDB_HOOK_SKIP_DUCKDB:-}" = 1 ]; then
+  echo "pre-commit: SPURDB_HOOK_SKIP_DUCKDB=1, skipping duckdb-engine,dashboard gates (CI still runs them)"
+else
+  run "clippy duckdb" cargo clippy --no-default-features --all-targets --features duckdb-engine,dashboard -- -D warnings
+  run "clippy production" cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard -- -D warnings
+  run "test duckdb lib" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_service
+  run "test query snapshot" cargo test --no-default-features --features duckdb-engine,dashboard --lib query_snapshot_tests
+  run "test server" cargo test --no-default-features --features duckdb-engine,dashboard --lib server
+  run "test duckdb it" cargo test --no-default-features --features duckdb-engine,dashboard --test read_path --test dashboard --test server
+fi
+
+if [ "$fail" -ne 0 ]; then
+  cat >&2 <<MSG
+
+pre-commit: gates failed, commit aborted.
+  cargo fmt --all                 # fixes formatting
+  cargo clippy --no-default-features --fix --all-targets --features "$features"   # fixes many lints
+  SPURDB_HOOK_SKIP_DUCKDB=1 git commit   # skip the DuckDB gates (CI runs them)
+  git commit --no-verify          # skip, if you know why
+MSG
+  exit 1
+fi
