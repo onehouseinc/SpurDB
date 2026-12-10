@@ -1,0 +1,16 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# tokio's blocking-pool metrics are gated behind this cfg. Encode runs on
+# spawn_blocking and is 23% of flush time, so without it the one pool that
+# does the heaviest CPU work is the only one that cannot be observed.
+#
+# Set here rather than in the Dockerfile so local builds, CI and the image all
+# compile the same tokio. A RUSTFLAGS that only the image sets would mean the
+# binary under test is not the binary that was benchmarked.
+#
+# Cost: cfg(tokio_unstable) APIs carry no semver guarantee, so a tokio bump can
+# break the build. The pin in rust-toolchain.toml plus a locked tokio keeps
+# that a deliberate upgrade, not a surprise.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

@@ -1,0 +1,158 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "spurdb"
+version = "0.1.0"
+edition = "2021"
+# crates.io gets the library and the server; tests and dev data stay here.
+include = ["/src/**", "/dashboard/dist/**", "/build.rs", "/README.md", "/LICENSE.txt", "/NOTICE"]
+license = "Apache-2.0"
+description = "An open-source database on object storage for AI agents"
+repository = "https://github.com/onehouseinc/spurdb"
+homepage = "https://github.com/onehouseinc/spurdb"
+readme = "README.md"
+keywords = ["opentelemetry", "otlp", "tracing", "iceberg", "parquet"]
+categories = ["database-implementations", "development-tools::debugging"]
+
+[features]
+# What `cargo install spurdb` builds: the server with DuckDB compiled in and the trace explorer.
+default = ["duckdb-bundled", "dashboard"]
+# In-process sampling profiler, opt-in. Off by default so the shipped binary
+# carries no profiler.
+profile = ["dep:pprof"]
+# jemalloc as the Rust global allocator, with the flush-buffer tuning baked in.
+# Measured 2026-09-16 on Graviton5: +52% spans/s over glibc, sys 38% -> 8%.
+# See src/common/alloc.rs and docs/configurations.md.
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+# ADBC (Flight SQL) read interface. Engine-free: builds without DuckDB.
+read = ["dep:arrow-flight", "dep:tonic", "dep:sqlparser"]
+# DuckDB as the read engine, linked against DuckDB's own release build instead of
+# compiling it: the shared library by default, or the static one with
+# scripts/duckdb-prebuilt.sh (see build.rs). A shared-library binary needs libduckdb at runtime.
+duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
+# The engine with DuckDB built from its bundled source, for every shipped binary.
+# Internal; consumers only see the Flight SQL interface.
+duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
+# Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
+dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
+# Makes the internal modules public for integration tests, via the self dev-dependency
+# below. Never enable it in a shipped build. See docs/crate-layout.md.
+test-util = []
+
+[dependencies]
+thiserror = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+arrow = { version = "58", features = ["json"] }
+parquet = "58"
+# CLOCK_THREAD_CPUTIME_ID: per-stage CPU time, which wall-clock timers cannot
+# give for a stage that awaits (put reads ~93ms wall, near-zero cpu).
+libc = "0.2"
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = "0.14.4"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "fs"] }
+axum = "0.8.9"
+tower-http = { version = "0.7.0", features = ["decompression-gzip", "timeout"] }
+# Already in the tree via tower-http; named to tell corrupt gzip from a dropped connection.
+flate2 = "1"
+# In the tree via axum; its errors mark a transport failure, which also reports UnexpectedEof.
+hyper = "1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+metrics = "0.24.6"
+metrics-exporter-prometheus = "0.18.3"
+opentelemetry = "0.32.0"
+opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.32.0", features = ["http-proto"] }
+tracing-opentelemetry = "0.33.0"
+sonic-rs = "0.5.8"
+object_store = { version = "0.14.1", features = ["aws", "gcp", "azure"] }
+url = "2.5.8"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+base64 = "0.22"
+# Deterministic IDs for `spurdb load-sample-traces`.
+sha2 = "0.10"
+futures = "0.3.34"
+# Iceberg sink. 0.11 is on arrow 58, which duckdb (^58) can link with.
+iceberg = "0.11.0"
+# The supported catalogs: REST, Glue (AWS) and SQL (SQLite). Same version as the
+# core crate — a catalog built against different table metadata than the writer
+# would be a silent mismatch.
+iceberg-catalog-rest = "0.11.0"
+iceberg-catalog-glue = "0.11.0"
+# Local single-host catalog on a SQLite file, so a second process can read the table.
+iceberg-catalog-sql = "0.11.0"
+# iceberg-catalog-sql uses sqlx's Any driver; the backend must be enabled here.
+sqlx = { version = "0.8", default-features = false, features = ["any", "sqlite", "runtime-tokio"] }
+# The REST catalog REQUIRES a storage factory -- unlike Glue, which tolerates
+# None -- so without this a `rest` run dies at create_table with
+# "StorageFactory must be provided for RestCatalog". Resolves s3/gcs from
+# the table's own location.
+iceberg-storage-opendal = { version = "0.11.0", features = ["opendal-gcs"] }
+# Same versions iceberg-storage-opendal links; for the shared S3 credential cache.
+reqsign-core = "3.3"
+reqsign-aws-v4 = "3.3"
+
+# Already in the tree via object_store/arrow; direct so multipart parts can be
+# zero-copy Bytes slices rather than per-part Vec copies.
+bytes = "1"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+tikv-jemallocator = { version = "0.7.0", optional = true }
+tikv-jemalloc-ctl = { version = "0.7.0", optional = true }
+duckdb = { version = "=1.20000.2", optional = true }
+# Registers a prebuilt static DuckDB's extensions before main; see src/query_service/duckdb_engine/prebuilt.rs.
+ctor = { version = "1.0.13", optional = true }
+arrow-flight = { version = "58.4", features = ["flight-sql"], optional = true }
+tonic = { version = "0.14", optional = true }
+sqlparser = { version = "0.63", features = ["visitor"], optional = true }
+toml = { version = "0.8", optional = true }
+rust-embed = { version = "8.12", optional = true }
+mime_guess = { version = "2.0.5", optional = true }
+
+[dev-dependencies]
+spurdb = { path = ".", default-features = false, features = ["test-util"] }
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "trace"] }
+temp-env = "0.3.6"
+tower = { version = "0.5.3", features = ["util"] }
+tokio = { version = "1.53.1", features = ["process", "test-util"] }
+# Drives a real connection, so a hang-up mid-body fails the way it does in production.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["cookies", "json"] }
+# Tests implement iceberg's `#[typetag::serde]` Storage; already a transitive dependency.
+typetag = "0.2"
+
+[[bin]]
+name = "spurdb"
+path = "src/bin/spurdb.rs"
+# Same name as the library; documenting both would collide.
+doc = false
+required-features = ["duckdb-engine", "dashboard"]
+
+# Sampling profiler, opt-in. Works where perf cannot (non-root, no
+# CAP_PERFMON, read-only /): an in-process SIGPROF sampler needs none of that.
+[dependencies.pprof]
+version = "0.15"
+features = ["flamegraph"]
+optional = true
+
+# tokio_unstable comes from .cargo/config.toml. Declaring it here keeps
+# `unexpected_cfgs` on for every OTHER typo'd cfg rather than switching the
+# lint off wholesale.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+# Symbol names for flamegraphs. debug=1 is line-table only, not full DWARF,
+# so the binary grows but codegen is unchanged.
+[profile.release]
+debug = 1
+
+# Release builds (dist): thin LTO for smaller binaries.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+# release keeps debug = 1; with bundled DuckDB that fills the runner disk.
+debug = false

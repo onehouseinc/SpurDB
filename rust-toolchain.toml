@@ -1,0 +1,15 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Pins the toolchain so local gates and CI run the same clippy.
+#
+# Why: CI uses `dtolnay/rust-toolchain@stable`, which floats. A local stable
+# that has drifted behind runs a clippy with fewer lints, so `cargo clippy -D
+# warnings` passes locally and fails in CI on unchanged code — which is exactly
+# what happened with `clippy::cloned_ref_to_slice_refs` (1.98, absent in 1.92).
+#
+# Bumping this is a deliberate commit that shows the new lints, rather than a
+# surprise on someone else's PR.
+[toolchain]
+channel = "1.98.0"
+components = ["clippy", "rustfmt"]

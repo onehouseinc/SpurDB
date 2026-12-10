@@ -1,0 +1,20 @@
+# Copyright 2026 Onehouse, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+/target
+/LICENSE.third-party
+/LICENSE.rust-standard-library.html
+docs/session-notes.md
+dashboard/node_modules
+dashboard/dist
+dashboard/test-results
+dashboard/playwright-report
+dashboard/.vitest
+
+/spurdb-data
+/warehouse
+/spurdb-catalog.db*
+__pycache__/
+
+/spurdb-data
+/spurdb-read-cache
