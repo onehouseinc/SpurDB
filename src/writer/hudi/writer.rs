@@ -13,8 +13,9 @@ use crate::writer::table_writer::{EncodeInput, EncodedFile, TableWriter};
 use arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use futures::StreamExt;
 use hudi_core::table::Table;
-use object_store::ObjectStoreExt;
+use object_store::{ObjectStore, ObjectStoreExt};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -99,6 +100,29 @@ fn codec(compression: Compression) -> &'static str {
     }
 }
 
+/// hudi-rs adds the environment's storage options under their full names, so an option given
+/// under a short name such as `region` takes the full name to replace the environment's.
+fn full_option_name(scheme: &str, key: &str) -> String {
+    use object_store::{aws::AmazonS3ConfigKey, azure::AzureConfigKey, gcp::GoogleConfigKey};
+    let key = key.to_ascii_lowercase();
+    let full = match scheme {
+        "s3" | "s3a" => key
+            .parse()
+            .ok()
+            .map(|k: AmazonS3ConfigKey| k.as_ref().to_string()),
+        "gs" => key
+            .parse()
+            .ok()
+            .map(|k: GoogleConfigKey| k.as_ref().to_string()),
+        "az" | "azure" | "abfss" => key
+            .parse()
+            .ok()
+            .map(|k: AzureConfigKey| k.as_ref().to_string()),
+        _ => None,
+    };
+    full.unwrap_or(key)
+}
+
 impl HudiWriter {
     pub async fn open(
         location: &TableLocation,
@@ -128,15 +152,25 @@ impl HudiWriter {
             SinkError::Storage(format!("hudi table {base_uri}: {step}: {error}"))
         };
         let parsed = url::Url::parse(&url).map_err(|e| failed("url", &e))?;
-        let storage_options = url_options(&url, &parsed, Vec::new())?;
-        let (store, properties) = parse_target_with(
-            &format!("{base_uri}/.hoodie/hoodie.properties"),
-            storage_options.clone(),
-        )?;
+        let storage_options: Vec<(String, String)> = url_options(&url, &parsed, Vec::new())?
+            .into_iter()
+            .map(|(key, value)| (full_option_name(parsed.scheme(), &key), value))
+            .collect();
+        let (store, root) = parse_target_with(&base_uri, storage_options.clone())?;
+        let properties = root.clone().join(".hoodie").join("hoodie.properties");
         // Only a definite "not found" creates: any other error may hide an existing table.
         match store.head(&properties).await {
             Ok(_) => {}
             Err(object_store::Error::NotFound { .. }) => {
+                // Hudi readers fail on a data file they did not name, such as another format's.
+                if let Some(found) = store.list(Some(&root)).next().await {
+                    let found = found.map_err(|e| failed("listing the table directory", &e))?;
+                    return Err(SinkError::Storage(format!(
+                        "hudi table {base_uri}: the directory has no .hoodie/hoodie.properties \
+                         but holds {}; a Hudi table needs an empty directory",
+                        found.location
+                    )));
+                }
                 storage_options
                     .iter()
                     .fold(Table::create(&base_uri), |table, (key, value)| {
@@ -149,6 +183,8 @@ impl HudiWriter {
                     // With hudi-rs's metadata table a commit takes longer the more commits came
                     // before it; without one it stays flat, and readers list the day folders.
                     .with_metadata_table_enabled(false)
+                    // Instants must not depend on the host's zone or repeat an hour at a DST change.
+                    .with_option("hoodie.table.timeline.timezone", "UTC")
                     .with_option(VERSION_METADATA_KEY, schema_version.as_str())
                     .create()
                     .await
@@ -171,6 +207,7 @@ impl HudiWriter {
                 schema_version.as_str()
             )));
         }
+        tracing::info!(table = %base_uri, "hudi table opened; it supports this one writer only");
         Ok(table)
     }
 
@@ -280,6 +317,28 @@ mod tests {
 
     const V1: SchemaVersion = SchemaVersion::V1;
 
+    struct Removed(String);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_short_storage_option_takes_the_name_hudi_rs_reads_from_the_environment() {
+        for (scheme, key, full) in [
+            ("s3", "region", "aws_region"),
+            ("s3a", "Endpoint", "aws_endpoint"),
+            ("s3", "aws_region", "aws_region"),
+            ("gs", "service_account", "google_service_account"),
+            ("abfss", "account_name", "azure_storage_account_name"),
+            ("s3", "not_an_option", "not_an_option"),
+            ("file", "region", "region"),
+        ] {
+            assert_eq!(full_option_name(scheme, key), full, "{scheme} {key}");
+        }
+    }
+
     fn location(tag: &str) -> TableLocation {
         let root = std::env::temp_dir().join(format!(
             "spurdb-hudi-unit-{tag}-{}-{}",
@@ -356,6 +415,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn every_flush_of_a_failed_commit_fails_and_the_next_commit_lands() {
         let location = location("round");
+        let _removed = Removed(crate::common::config::local_path(&location.storage_path).unwrap());
         let table = HudiWriter::open_table(&location, V1, Compression::Zstd(None))
             .await
             .unwrap();

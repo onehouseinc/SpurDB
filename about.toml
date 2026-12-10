@@ -26,3 +26,6 @@ accepted = [
 
 [inferno]
 accepted = ["CDDL-1.0"]
+
+[libbz2-rs-sys]
+accepted = ["bzip2-1.0.6"]

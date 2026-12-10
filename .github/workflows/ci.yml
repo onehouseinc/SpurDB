@@ -118,10 +118,6 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
-      # hudi-core builds Lance's protobuf code.
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
       # A new feature must be added to SINK_FEATURES or be one of the DuckDB features or test-util
       # (which the self dev-dependency enables), never silently skipped.
       - name: SINK_FEATURES covers every feature
@@ -202,9 +198,6 @@ jobs:
       # Without dev-dependencies test-util stays off: the only lint that sees dead or test-only code.
       - name: cargo clippy (production build)
         run: cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard -- -D warnings
-
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: cargo clippy (production build with hudi)
         run: cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,hudi -- -D warnings
