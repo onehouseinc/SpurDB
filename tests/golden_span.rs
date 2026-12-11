@@ -223,6 +223,143 @@ fn legacy_usage_keys_map_to_input_and_output() {
 }
 
 #[test]
+fn openinference_usage_and_cost_map_to_common_keys() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    for (k, v) in [
+        ("llm.token_count.prompt", 12),
+        ("llm.token_count.completion", 5),
+        ("llm.token_count.total", 17),
+    ] {
+        s.attributes.insert(k.into(), AnyValue::Int(v));
+    }
+    s.attributes
+        .insert("llm.cost.total".into(), AnyValue::Double(0.25));
+
+    let c = convert(&s, 1_000).record.columns;
+    let Value::I64Map(usage) = &c["provided_usage_details"] else {
+        panic!(
+            "provided_usage_details missing: {:?}",
+            c.keys().collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(usage.get("input"), Some(&12));
+    assert_eq!(usage.get("output"), Some(&5));
+    assert_eq!(usage.get("total"), Some(&17));
+    let Value::F64Map(cost) = &c["provided_cost_details"] else {
+        panic!(
+            "provided_cost_details missing: {:?}",
+            c.keys().collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(cost.get("total"), Some(&0.25));
+    let Value::F64Map(final_cost) = &c["cost_details"] else {
+        panic!("cost_details missing: {:?}", c.keys().collect::<Vec<_>>());
+    };
+    assert_eq!(final_cost.get("total"), Some(&0.25));
+}
+
+#[test]
+fn claude_code_usage_and_operation_cost_map_to_common_keys() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    s.attributes.insert("input_tokens".into(), AnyValue::Int(3));
+    s.attributes
+        .insert("output_tokens".into(), AnyValue::Int(4));
+    s.attributes
+        .insert("operation.cost".into(), AnyValue::Double(0.5));
+
+    let c = convert(&s, 1_000).record.columns;
+    let Value::I64Map(usage) = &c["provided_usage_details"] else {
+        panic!("provided_usage_details missing");
+    };
+    assert_eq!(usage.get("input"), Some(&3));
+    assert_eq!(usage.get("output"), Some(&4));
+    let Value::I64Map(final_usage) = &c["usage_details"] else {
+        panic!("usage_details missing");
+    };
+    assert_eq!(final_usage.get("total"), Some(&7));
+    let Value::F64Map(cost) = &c["cost_details"] else {
+        panic!("cost_details missing");
+    };
+    assert_eq!(cost.get("total"), Some(&0.5));
+}
+
+#[test]
+fn existing_usage_and_cost_sources_win() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    for (k, v) in [
+        ("gen_ai.usage.input_tokens", AnyValue::Int(9)),
+        ("llm.token_count.prompt", AnyValue::Int(1)),
+        ("input_tokens", AnyValue::Int(2)),
+        (
+            "trace.observation.cost_details",
+            AnyValue::Str(r#"{"total":0.25}"#.into()),
+        ),
+        ("llm.cost.total", AnyValue::Double(9.0)),
+        ("operation.cost", AnyValue::Double(8.0)),
+    ] {
+        s.attributes.insert(k.into(), v);
+    }
+
+    let c = convert(&s, 1_000).record.columns;
+    let Value::I64Map(usage) = &c["provided_usage_details"] else {
+        panic!("provided_usage_details missing");
+    };
+    assert_eq!(usage.get("input"), Some(&9));
+    let Value::F64Map(cost) = &c["provided_cost_details"] else {
+        panic!("provided_cost_details missing");
+    };
+    assert_eq!(cost.get("total"), Some(&0.25));
+}
+
+#[test]
+fn explicit_usage_and_cost_objects_suppress_new_aliases() {
+    let mut s = Span {
+        trace_id: "t1".into(),
+        span_id: "s1".into(),
+        ..Default::default()
+    };
+    for (k, v) in [
+        (
+            "trace.observation.usage_details",
+            AnyValue::Str(r#"{"input":100}"#.into()),
+        ),
+        ("llm.token_count.prompt", AnyValue::Int(1)),
+        ("input_tokens", AnyValue::Int(2)),
+        (
+            "trace.observation.cost_details",
+            AnyValue::Str(r#"{"total":0.25}"#.into()),
+        ),
+        ("llm.cost.total", AnyValue::Double(9.0)),
+        ("operation.cost", AnyValue::Double(8.0)),
+    ] {
+        s.attributes.insert(k.into(), v);
+    }
+
+    let c = convert(&s, 1_000).record.columns;
+    let Value::I64Map(usage) = &c["provided_usage_details"] else {
+        panic!("provided_usage_details missing");
+    };
+    assert_eq!(usage.get("input"), Some(&100));
+    assert!(!usage.contains_key("output"));
+    let Value::F64Map(cost) = &c["provided_cost_details"] else {
+        panic!("provided_cost_details missing");
+    };
+    assert_eq!(cost.get("total"), Some(&0.25));
+}
+
+#[test]
 fn completion_start_time_accepts_rfc3339() {
     let mut s = Span {
         trace_id: "t1".into(),
