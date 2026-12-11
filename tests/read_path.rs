@@ -1008,6 +1008,83 @@ async fn time_functions_and_intervals_run() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn now_interval_prunes_files_that_cannot_match() {
+    let root = tempdir("engine-now-prune");
+    let warehouse = format!("file://{}", root.display());
+    let catalog = memory_catalog(&warehouse).await.expect("catalog");
+    ensure_namespace(catalog.as_ref(), NS).await.expect("ns");
+    let mut sink = TestIcebergWriter::new(
+        Arc::clone(&catalog),
+        NS,
+        TABLE,
+        spurdb::common::schema::SchemaVersion::V1,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .expect("sink");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let day = 86_400_000_000_000u64;
+    for (i, start) in [now - 2 * day, now - 3_600_000_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        let s = Span {
+            trace_id: "t1".into(),
+            span_id: format!("s{i}"),
+            name: "llm-call".into(),
+            start_time_unix_nano: start,
+            end_time_unix_nano: start + 1_000_000,
+            resource_attributes: Arc::new(HashMap::new()),
+            ..Default::default()
+        };
+        sink.append(&[convert(&s, 1_000 + i as i64).record])
+            .expect("append");
+        flush_and_publish(&mut sink).await.expect("flush");
+    }
+    let engine = DuckDbEngine::iceberg(Arc::clone(&catalog), ident())
+        .await
+        .expect("engine");
+
+    let mut by_dir: HashMap<std::path::PathBuf, Vec<std::path::PathBuf>> = HashMap::new();
+    for file in parquet_files(&root) {
+        by_dir
+            .entry(file.parent().unwrap().to_path_buf())
+            .or_default()
+            .push(file);
+    }
+    assert_eq!(by_dir.len(), 2, "one file per day partition");
+    let mut dirs: Vec<_> = by_dir.keys().cloned().collect();
+    dirs.sort();
+    let old = by_dir.remove(&dirs[0]).expect("the older partition");
+    let hidden: Vec<_> = old
+        .iter()
+        .map(|path| {
+            let hidden = path.with_extension("hidden");
+            std::fs::rename(path, &hidden).expect("hide the excluded file");
+            hidden
+        })
+        .collect();
+
+    for sql in [
+        "SELECT * FROM traces WHERE start_time > now() - INTERVAL '1 day'",
+        "SELECT * FROM traces WHERE start_time > current_timestamp - INTERVAL '1 day'",
+    ] {
+        let got = scoped(&engine, sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(count(&got), 1, "{sql}");
+    }
+
+    for (original, hidden) in old.iter().zip(&hidden) {
+        std::fs::rename(hidden, original).expect("restore");
+    }
+    std::fs::remove_dir_all(root).expect("clean up");
+}
+
 /// Only fails on a non-UTC host: `TZ=America/Los_Angeles cargo test ...`.
 #[tokio::test(flavor = "multi_thread")]
 async fn query_connections_run_in_utc() {

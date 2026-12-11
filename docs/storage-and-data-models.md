@@ -189,6 +189,8 @@ Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces` and `t
 | Map | `element_at`, `map_extract`, `map_keys`, `map_values`, `cardinality` |
 | JSON | `json_extract`, `json_extract_string`, `json_array_length` |
 
+`now()` and `current_timestamp` are evaluated once per query and bound as a timestamp literal, so a filter such as `start_time > now() - INTERVAL '1 hour'` prunes data files instead of reading every partition.
+
 **NOTE:** The dashboard may estimate missing costs from model prices and token usage. Those estimates and the query-only columns are not written back into V1 data files.
 
 ## Types Mapping
