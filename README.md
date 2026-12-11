@@ -188,6 +188,11 @@ claude_code.interaction
 └── claude_code.llm_request
 ```
 
+See [Claude Code telemetry](docs/claude-code.md) for the user-settings form, the
+columns and attributes SpurDB stores, verification queries, privacy gates and
+troubleshooting. The repository also includes a setup skill: run
+`/spurdb-claude-code` in a Claude Code session started in this repository.
+
 **Any agent.** Agent frameworks that emit OpenTelemetry read the standard exporter variables. The SDK appends `/v1/traces` to `OTEL_EXPORTER_OTLP_ENDPOINT`; set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` instead to give the full URL. SpurDB stores traces only and answers metrics and logs exports with `501`, so turn those exporters off if the agent sends them. Set the variables in the agent's environment:
 
 ```bash

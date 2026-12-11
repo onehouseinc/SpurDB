@@ -131,7 +131,7 @@ SpurDB maintains schema versions for the trace table. The current build supports
 | `telemetry_sdk_name` | — | string | *resource* `telemetry.sdk.name` |
 | `telemetry_sdk_version` | — | string | *resource* `telemetry.sdk.version` |
 | `trace_name` | — | string | `trace.name` |
-| `type` | — | string | Span category from a recognized `trace.observation.type` value (case-insensitive), then supported SDK inference, then specific model attributes; otherwise `SPAN`. An unsupported explicit type falls through to inference. |
+| `type` | — | string | Span category from a recognized `trace.observation.type` value (case-insensitive), then supported SDK inference including Claude Code's `span.type`, then specific model attributes; otherwise `SPAN`. An unsupported explicit type falls through to inference. |
 | `usage_details` | — | json | `provided_usage_details` plus `total` when absent, summed across all buckets with int64 saturation |
 | `user_id` | — | string | `user.id`, else `trace.user.id` |
 | `version` | — | string | `trace.version`, else *resource* `service.version` |
