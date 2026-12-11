@@ -15,6 +15,7 @@ Defaults that scale with cores or memory use the effective values, which respect
 - [Storage path](#storage-path)
 - [Trace table configs](#trace-table-configs)
 - [Iceberg catalog and commits](#iceberg-catalog-and-commits)
+- [Hudi table](#hudi-table)
 - [Writer](#writer)
 - [Query service](#query-service)
 - [Dashboard](#dashboard)
@@ -80,10 +81,11 @@ With the defaults and `--storage-path s3://my-bucket/spurdb`:
 |---|---|
 | `iceberg` (default) | `s3://my-bucket/spurdb/default_db/traces/traces_table/metadata/` and `.../data/start_time_day=<day>/`. The Iceberg namespace is `default_db` and the table is `traces_table`. SpurDB keeps its own files in `.../.spurdb/`, with recovery markers in `.spurdb/markers/` |
 | `parquet` | `s3://my-bucket/spurdb/default_db/traces/traces_table/date=<day>/traces-*.parquet` |
+| `hudi` | `s3://my-bucket/spurdb/default_db/traces/traces_table/.hoodie/` and `.../date=<day>/`. The Hudi table name is `traces_table` |
 
 Storage credentials come from the provider's standard environment variables or workload identity; see [Storage and data models](storage-and-data-models.md#credentials). Google Cloud Storage uses Application Default Credentials: a service account key file named by `GOOGLE_APPLICATION_CREDENTIALS`, the file written by `gcloud auth application-default login`, or the metadata server on Google Cloud. The query service reads `gs://` with an access token from those credentials and renews it every minute.
 
-Azure URLs (`az://`, `azure://`, `abfss://`) are accepted only by the Parquet-format writer (`--services writer`). The Iceberg format and the query service do not support them.
+Azure URLs (`az://`, `azure://`, `abfss://`) are accepted only by the writer (`--services writer`) with the Hudi or Parquet format. The Iceberg format and the query service do not support them.
 
 An Iceberg catalog records a table's location when the table is created, so the storage path decides the location only for a new table. If the catalog already has a table with the same database and table name at another location, the writer and the query service refuse to start and name both locations. Start with the original `--storage-path`, or use a different `SPURDB_DATABASE_NAME`, `SPURDB_TRACE_TABLE_NAME` or catalog. This matters most with an object-store storage path, whose default SQLite catalog (`./spurdb-catalog.db`) is in the working directory and not under the storage path.
 
@@ -93,10 +95,10 @@ Use the same values in the writer and the query service.
 
 | Variable | Default | Description |
 |---|---|---|
-| `SPURDB_TABLE_FORMAT` | `iceberg` | `iceberg`, or `parquet` for plain Parquet files with no catalog |
+| `SPURDB_TABLE_FORMAT` | `iceberg` | `iceberg`, `hudi` for an [Apache Hudi table](#hudi-table), or `parquet` for plain Parquet files with no catalog |
 | `SPURDB_DATABASE_NAME` | `default_db` | Directory under the storage path and, for Iceberg, the namespace. 1 to 128 letters, digits or `_` |
 | `SPURDB_TRACE_TABLE_NAME` | `traces_table` | Table directory and, for Iceberg, the table name. 1 to 128 letters, digits or `_`. The SQL name stays `traces` |
-| `SPURDB_TRACE_TABLE_COMPRESSION` | `zstd` | Data-file compression: `zstd`, `zstd:<level>` (1 to 22), `lz4` or `none`. Dictionary encoding is always enabled |
+| `SPURDB_TRACE_TABLE_COMPRESSION` | `zstd` | Data-file compression: `zstd`, `zstd:<level>` (1 to 22), `lz4` or `none`. Dictionary encoding is always enabled. Hudi: `zstd` is level 1, `zstd:<level>` is rejected, and `lz4` writes Parquet `LZ4`, not `LZ4_RAW` |
 | `SPURDB_TRACE_TABLE_SCHEMA_VERSION` | `V1` | Trace schema version. Only `V1` (43 columns) is supported |
 
 ## Iceberg catalog and commits
@@ -114,6 +116,28 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_ICEBERG_RECOVERY_MIN_AGE_MS` | the larger of `60000` and 3 × the commit interval | Age a marker must reach before recovery acts on it, so a commit in progress is left alone |
 | `SPURDB_ICEBERG_EXPIRE_INTERVAL_MS` | `900000` | How often the writer expires snapshots and deletes the files only they referenced. `off` disables expiry |
 | `SPURDB_ICEBERG_EXPIRE_OLDER_THAN_MS` | `86400000` | Snapshots older than this expire. The newest 10 are always kept |
+
+## Hudi table
+
+`SPURDB_TABLE_FORMAT=hudi` writes an [Apache Hudi](https://hudi.apache.org) copy-on-write table through [hudi-rs](https://github.com/apache/hudi-rs). The query service does not read Hudi tables, so run the writer alone and query with a Hudi reader such as Spark or hudi-rs:
+
+```bash
+SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path s3://my-bucket/spurdb
+```
+
+A request returns `200` once the Hudi commit containing its spans completes; flushes that queue during a commit go into the next one. hudi-rs uploads the files inside the commit, so `SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS` does not apply, and on a local path it does not fsync before the commit returns.
+
+| Table setting | Value |
+|---|---|
+| Table type and version | Copy-on-write, version 9, UTC instants |
+| Record key | `trace_id,span_id`; `_hoodie_record_key` is `trace_id:<id>,span_id:<id>` |
+| Partitioning | Hive-style `date=<YYYY-MM-DD>/`, the UTC day of `start_time` |
+| Ordering field | `written_at` |
+| Metadata table | Disabled |
+
+- **One writer per table.** hudi-rs has no multi-writer concurrency control, and a second writer can roll back the first one's in-flight commit. Stop the old writer before starting a new one, for example with a `Recreate` deployment on Kubernetes.
+- **Empty or existing table only.** The writer refuses a directory that holds other files, such as another format's table.
+- **Append-only.** No cleaning, clustering or compaction, and a span sent twice is stored twice.
 
 ## Writer
 

@@ -25,3 +25,7 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+exceptions = [
+    # Permissive bzip2 codec in hudi-core's Avro reader.
+    { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
+]

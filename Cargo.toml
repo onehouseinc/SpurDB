@@ -16,8 +16,8 @@ keywords = ["opentelemetry", "otlp", "tracing", "iceberg", "parquet"]
 categories = ["database-implementations", "development-tools::debugging"]
 
 [features]
-# What `cargo install spurdb` builds: the server with DuckDB compiled in and the trace explorer.
-default = ["duckdb-bundled", "dashboard"]
+# What `cargo install spurdb` builds: the server with DuckDB compiled in, the trace explorer and Hudi.
+default = ["duckdb-bundled", "dashboard", "hudi"]
 # In-process sampling profiler, opt-in. Off by default so the shipped binary
 # carries no profiler.
 profile = ["dep:pprof"]
@@ -36,6 +36,8 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
+# Hudi table format via hudi-rs. It adds arrow 59, parquet 59 and Lance to the build.
+hudi = ["dep:hudi-core", "dep:arrow59", "arrow/ffi"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
 test-util = []
@@ -94,6 +96,11 @@ iceberg-storage-opendal = { version = "0.11.0", features = ["opendal-gcs"] }
 # Same versions iceberg-storage-opendal links; for the shared S3 credential cache.
 reqsign-core = "3.3"
 reqsign-aws-v4 = "3.3"
+
+# hudi-core is on arrow 59, the rest of the tree on 58 (see arrow_bridge.rs). No default
+# features: RocksDB is only for merge-on-read spilling.
+hudi-core = { version = "=0.7.0-rc.1", default-features = false, optional = true }
+arrow59 = { package = "arrow", version = "59.2", default-features = false, features = ["ffi"], optional = true }
 
 # Already in the tree via object_store/arrow; direct so multipart parts can be
 # zero-copy Bytes slices rather than per-part Vec copies.

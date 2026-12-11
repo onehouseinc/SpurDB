@@ -19,9 +19,11 @@ SpurDB stores every span as one row in a single trace table. By default it is an
 
 By default the table is an Iceberg table: the namespace is the database name, the table name is `traces_table`, and its `data/` and `metadata/` folders sit in the table directory. SpurDB keeps its own files in a `.spurdb/` folder beside them; recovery markers are in `.spurdb/markers/`.
 
+With `SPURDB_TABLE_FORMAT=hudi` the table directory is a Hudi table, with its timeline in `.hoodie/` and one folder per day. See [Hudi table](configurations.md#hudi-table).
+
 ### Partitioning
 
-Both formats partition by the **UTC calendar day of each span's `start_time`**, the span's start time supplied by the client. Iceberg applies `day(start_time)` through the partition field `start_time_day`, producing paths such as `data/start_time_day=2026-11-17/`. The Parquet format uses `date=2026-11-17/` for the same UTC date.
+Every format partitions by the **UTC calendar day of each span's `start_time`**, the span's start time supplied by the client. Iceberg applies `day(start_time)` through the partition field `start_time_day`, producing paths such as `data/start_time_day=2026-11-17/`. Hudi and Parquet use `date=2026-11-17/`; Hudi rows also carry the day in a `date` string column, since Hudi partitions on a column.
 
 SpurDB converts the client's Unix nanoseconds to a timestamp in microseconds. The timestamp stays a timestamp in the table; only the partition path renders its UTC date as `YYYY-MM-DD`. `written_at` records when SpurDB processed the write request and does not determine the partition.
 
@@ -29,6 +31,7 @@ For example, a span starting at `2026-02-10T23:30:00-08:00` has UTC start time `
 
 - Parquet: `<storage-path>/default_db/traces/traces_table/date=2026-02-11/<file>.parquet`.
 - Iceberg: `day(start_time)` produces the `start_time_day=2026-02-11` partition. By default, files are written under `<table-location>/data/start_time_day=2026-02-11/`.
+- Hudi: `<storage-path>/default_db/traces/traces_table/date=2026-02-11/<file>.parquet`, with `date` set to `2026-02-11` in each row.
 
 ### Credentials
 
@@ -47,7 +50,7 @@ Both the writer and query service support external catalogs. Set `SPURDB_ICEBERG
 
 ### Plain Parquet format
 
-To write plain Parquet files instead of an Iceberg table, set `SPURDB_TABLE_FORMAT=parquet`. Use the same storage path and format for the writer and query service. The writer and the query service both support a local path, Amazon S3 and Google Cloud Storage in either format. See [storage path](configurations.md#storage-path).
+To write plain Parquet files instead of an Iceberg table, set `SPURDB_TABLE_FORMAT=parquet`. Use the same storage path and format for the writer and query service. The writer and the query service both support a local path, Amazon S3 and Google Cloud Storage in the Iceberg and Parquet formats. See [storage path](configurations.md#storage-path).
 
 ## Terminology
 
@@ -193,16 +196,18 @@ Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces` and `t
 
 ## Types Mapping
 
-SpurDB uses Arrow types in memory and Parquet types in storage; the table below maps each trace field type to its Arrow/Parquet and Iceberg representation.
+SpurDB uses Arrow types in memory and Parquet types in storage; the table below maps each trace field type to its Arrow/Parquet, Iceberg and Hudi representation.
 
-| Type here | Arrow / Parquet | Iceberg |
-|---|---|---|
-| string | `Utf8` | `string` |
-| int64 | `Int64` | `long` |
-| bool | `Boolean` | `boolean` |
-| timestamp | `Timestamp(Microsecond, None)`, UTC microseconds | `timestamp` |
-| list&lt;string&gt; | `List<Utf8>` | `list<string>` |
-| Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` |
-| json | `Utf8` holding a JSON object (`{"input":12,"total":12}`) | `string` |
+| Type here | Arrow / Parquet | Iceberg | Hudi |
+|---|---|---|---|
+| string | `Utf8` | `string` | `string` |
+| int64 | `Int64` | `long` | `long` |
+| bool | `Boolean` | `boolean` | `boolean` |
+| timestamp | `Timestamp(Microsecond, None)`, UTC microseconds | `timestamp` | `long` with the `local-timestamp-micros` logical type |
+| list&lt;string&gt; | `List<Utf8>` | `list<string>` | `array<string>` |
+| Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` | `array<record<key: string, value: string>>`, one entry for each key |
+| json | `Utf8` holding a JSON object (`{"input":12,"total":12}`) | `string` | `string` |
+
+Hudi stores a map as a list of entries because hudi-rs does not write map columns; Spark's `map_from_entries` restores it. Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
 
 Timestamps are truncated from the span's nanoseconds to microseconds.
