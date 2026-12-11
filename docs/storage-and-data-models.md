@@ -116,9 +116,9 @@ SpurDB maintains schema versions for the trace table. The current build supports
 | `name` | — | string | OTLP span name |
 | `prompt_name` | — | string | `trace.observation.prompt.name`, else `trace.prompt.name` |
 | `prompt_version` | — | int64 | `trace.observation.prompt.version`, else `trace.prompt.version` |
-| `provided_cost_details` | — | json | Numeric fields from the `trace.observation.cost_details` JSON object; non-numeric values are dropped and negative numbers are retained |
+| `provided_cost_details` | — | json | Numeric fields from the `trace.observation.cost_details` JSON object; non-numeric values are dropped and negative numbers are retained. Without that object, `llm.cost.total`, else `operation.cost`, becomes `total` |
 | `provided_model_name` | — | string | `trace.observation.model.name`, `gen_ai.response.model`, `ai.model.id`, `gen_ai.request.model`, `llm.response.model`, `llm.model_name` or `model` |
-| `provided_usage_details` | — | json | Non-negative numeric fields from the `trace.observation.usage_details` JSON object, retaining its keys and truncating to int64; otherwise normalized `gen_ai.usage.<k>` attributes. A valid explicit object suppresses fallback, even when empty |
+| `provided_usage_details` | — | json | Non-negative numeric fields from the `trace.observation.usage_details` JSON object, retaining its keys and truncating to int64; otherwise normalized `gen_ai.usage.<k>` attributes, with missing keys filled from OpenInference `llm.token_count.prompt`/`completion`/`total`, then Claude Code `input_tokens`/`output_tokens`. A valid explicit object suppresses fallback, even when empty |
 | `release` | — | string | `trace.release` |
 | `scope_name` | — | string | OTLP instrumentation scope name |
 | `scope_version` | — | string | OTLP instrumentation scope version |
