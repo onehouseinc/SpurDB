@@ -6,6 +6,8 @@
 use arrow::array::{Array, AsArray, StringArray};
 use arrow::datatypes::{DataType, TimestampMicrosecondType};
 use arrow::record_batch::RecordBatch;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use spurdb::common::config::{Compression, TableFormat, TableLocation, TableType};
 use spurdb::common::error::SinkError;
@@ -17,6 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 
 const DAY_NANOS: u64 = 86_400_000_000_000;
 
@@ -392,7 +395,7 @@ async fn a_directory_that_already_holds_files_is_not_made_a_hudi_table() {
     assert!(!table_dir(&location).join(".hoodie").exists());
 }
 
-/// A directory without write or read permission until dropped, to fail the storage calls in it.
+/// Removes a directory's permissions until dropped, failing storage calls in it.
 #[cfg(unix)]
 struct Locked(PathBuf);
 
@@ -438,8 +441,7 @@ fn timeline(location: &TableLocation, suffix: &str) -> usize {
 
 const DAY: &str = "date=2026-02-10";
 
-/// A commit fails before its instant is requested (timeline locked) or after, while it stores
-/// data files (day folder locked). Either way the write is refused, and the retry lands once.
+/// Fails before the instant is requested (timeline locked) and after (day folder locked).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_commit_is_not_acked_and_its_retry_stores_the_span_once() {
@@ -493,7 +495,6 @@ async fn a_restarted_writer_rolls_back_the_commit_its_predecessor_left_pending()
     assert_eq!(timeline(&location, ".commit.requested"), 2);
 }
 
-/// Storage fails on every third round of concurrent writes: exactly the acked spans are stored.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn no_acked_span_is_lost_and_no_refused_span_is_stored_across_failures() {
@@ -538,6 +539,147 @@ async fn a_dropped_request_still_commits_its_spans_and_frees_its_bytes() {
     }
     workers.drain().await.unwrap();
     assert_eq!(span_ids(&writer).await, ["a"]);
+    assert_eq!(workers.buffered_bytes(), 0);
+}
+
+fn app(workers: &Workers) -> axum::Router {
+    use spurdb::writer::rate_limiter::{RateLimitConfig, RateLimiter};
+    spurdb::writer::endpoint::router(spurdb::writer::endpoint::AppState {
+        writer: workers.clone(),
+        max_body_bytes: Some(8 << 20),
+        metrics: None,
+        rate_limiter: Arc::new(RateLimiter::new(RateLimitConfig {
+            per_second: 1e6,
+            burst: 2e6,
+        })),
+        admission: None,
+    })
+}
+
+/// An OTLP/JSON export and its trace ids, unique per `request`, all on one day.
+fn export(request: u64, spans: usize) -> (Request<Body>, Vec<String>) {
+    let body = spurdb::writer::bench_payload::export_body(0, request, spans, 0);
+    let ids = (0..spans as u128)
+        .map(|i| format!("{:032x}", ((request as u128) << 32 | i) + 1))
+        .collect();
+    let request = Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    (request, ids)
+}
+
+async fn post(app: &axum::Router, request: Request<Body>) -> StatusCode {
+    app.clone().oneshot(request).await.unwrap().status()
+}
+
+async fn trace_ids(writer: &HudiWriter) -> Vec<String> {
+    let mut ids = strings(&writer.read_all().await.unwrap(), "trace_id");
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http_200_means_the_spans_are_committed_and_survive_a_restart() {
+    let (_dir, location) = location("http-ack");
+    let mut acked = Vec::new();
+    {
+        let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        let app = app(&workers);
+        for request in 0..3 {
+            let (request, ids) = export(request, 5);
+            assert_eq!(post(&app, request).await, StatusCode::OK);
+            acked.extend(ids);
+            acked.sort();
+            assert_eq!(trace_ids(&writer).await, acked);
+        }
+    }
+    let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    assert_eq!(trace_ids(&writer).await, acked);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_commit_answers_503_and_the_retried_request_is_stored_once() {
+    let (_dir, location) = location("http-retry");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let app = app(&workers);
+    let (first, mut stored) = export(0, 3);
+    assert_eq!(post(&app, first).await, StatusCode::OK);
+
+    let Some(lock) = Locked::new(table_dir(&location).join(DAY), 0o555) else {
+        return;
+    };
+    let (request, ids) = export(1, 3);
+    assert_eq!(post(&app, request).await, StatusCode::SERVICE_UNAVAILABLE);
+    drop(lock);
+    assert_eq!(trace_ids(&writer).await, stored);
+    assert_eq!(workers.buffered_bytes(), 0);
+
+    let (retry, _) = export(1, 3);
+    assert_eq!(post(&app, retry).await, StatusCode::OK);
+    stored.extend(ids);
+    stored.sort();
+    assert_eq!(trace_ids(&writer).await, stored);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_disconnect_after_the_body_still_commits_the_spans() {
+    let (_dir, location) = location("http-disconnect");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let app = app(&workers);
+    let (request, ids) = export(0, 4);
+    {
+        let mut response = std::pin::pin!(post(&app, request));
+        while workers.buffered_bytes() == 0 {
+            assert!(
+                futures::poll!(&mut response).is_pending(),
+                "answered before the drop"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    workers.drain().await.unwrap();
+    assert_eq!(trace_ids(&writer).await, ids);
+    assert_eq!(workers.buffered_bytes(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_200_is_stored_and_no_503_is_under_concurrent_requests_and_failures() {
+    let (_dir, location) = location("http-noloss");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let app = app(&workers);
+    let (first, mut acked) = export(0, 2);
+    assert_eq!(post(&app, first).await, StatusCode::OK);
+    let mut refused = 0;
+    for round in 0..9u64 {
+        let lock = match round % 3 {
+            2 => match Locked::new(table_dir(&location).join(DAY), 0o555) {
+                Some(lock) => Some(lock),
+                None => return,
+            },
+            _ => None,
+        };
+        let requests: Vec<_> = (0..6)
+            .map(|i| {
+                let (request, ids) = export(1 + round * 6 + i, 8);
+                let app = app.clone();
+                tokio::spawn(async move { (post(&app, request).await, ids) })
+            })
+            .collect();
+        for request in requests {
+            match request.await.unwrap() {
+                (StatusCode::OK, ids) => acked.extend(ids),
+                (StatusCode::SERVICE_UNAVAILABLE, _) if lock.is_some() => refused += 1,
+                (status, _) => panic!("round {round}: {status}"),
+            }
+        }
+    }
+    acked.sort();
+    assert_eq!(refused, 3 * 6);
+    assert_eq!(acked.len(), 2 + 6 * 6 * 8);
+    assert_eq!(trace_ids(&writer).await, acked);
     assert_eq!(workers.buffered_bytes(), 0);
 }
 
