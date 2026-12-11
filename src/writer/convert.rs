@@ -828,7 +828,46 @@ fn input_output(span: &Span) -> (Option<serde_json::Value>, Option<serde_json::V
         return (input, output);
     }
     let (sdk_input, sdk_output) = sdk_input_output(span);
-    (input.or(sdk_input), output.or(sdk_output))
+    let (event_input, event_output) = span_events_input_output(span).unwrap_or((None, None));
+    (
+        input.or(sdk_input).or(event_input),
+        output.or(sdk_output).or(event_output),
+    )
+}
+
+fn span_events_input_output(
+    span: &Span,
+) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
+    use serde_json::Value as J;
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for event in &span.events {
+        match event.name.as_str() {
+            "gen_ai.user.message" | "gen_ai.system.message" => inputs.push(span_event_json(event)),
+            "gen_ai.assistant.message" | "gen_ai.choice" => outputs.push(span_event_json(event)),
+            _ => {}
+        }
+    }
+    if inputs.is_empty() && outputs.is_empty() {
+        return None;
+    }
+    let input = (!inputs.is_empty()).then_some(J::Array(inputs));
+    let output = match outputs.len() {
+        0 => None,
+        1 => outputs.pop(),
+        _ => Some(J::Array(outputs)),
+    };
+    Some((input, output))
+}
+
+fn span_event_json(event: &crate::writer::otlp::SpanEvent) -> serde_json::Value {
+    use serde_json::Value as J;
+    let mut message = serde_json::Map::new();
+    message.insert("event.name".into(), J::String(event.name.clone()));
+    for (key, value) in sorted(&event.attributes) {
+        message.insert(key.clone(), value.to_json());
+    }
+    J::Object(message)
 }
 
 fn sdk_input_output(span: &Span) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
