@@ -119,10 +119,9 @@ A write request returns `200` after its data files and recovery markers are dura
 
 ## Hudi table
 
-`SPURDB_TABLE_FORMAT=hudi` writes an [Apache Hudi](https://hudi.apache.org) copy-on-write table through [hudi-rs](https://github.com/apache/hudi-rs). It needs the `hudi` Cargo feature, which the released binaries and images do not enable. The query service does not read Hudi tables, so run the writer alone and query with a Hudi reader such as Spark or hudi-rs:
+`SPURDB_TABLE_FORMAT=hudi` writes an [Apache Hudi](https://hudi.apache.org) copy-on-write table through [hudi-rs](https://github.com/apache/hudi-rs). The query service does not read Hudi tables, so run the writer alone and query with a Hudi reader such as Spark or hudi-rs:
 
 ```bash
-cargo install spurdb --locked --features hudi
 SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path s3://my-bucket/spurdb
 ```
 
