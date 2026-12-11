@@ -19,11 +19,11 @@ SpurDB stores every span as one row in a single trace table. By default it is an
 
 By default the table is an Iceberg table: the namespace is the database name, the table name is `traces_table`, and its `data/` and `metadata/` folders sit in the table directory. SpurDB keeps its own files in a `.spurdb/` folder beside them; recovery markers are in `.spurdb/markers/`.
 
-With `SPURDB_TABLE_FORMAT=hudi` the table directory is an Apache Hudi table: its timeline is in `.hoodie/`, and the data files are in one folder for each day. See [Hudi table](configurations.md#hudi-table).
+With `SPURDB_TABLE_FORMAT=hudi` the table directory is a Hudi table, with its timeline in `.hoodie/` and one folder per day. See [Hudi table](configurations.md#hudi-table).
 
 ### Partitioning
 
-Every format partitions by the **UTC calendar day of each span's `start_time`**, the span's start time supplied by the client. Iceberg applies `day(start_time)` through the partition field `start_time_day`, producing paths such as `data/start_time_day=2026-11-17/`. The Parquet and Hudi formats use `date=2026-11-17/` for the same UTC date. A Hudi table partitions on a column, so its rows also carry that day in a `date` string column.
+Every format partitions by the **UTC calendar day of each span's `start_time`**, the span's start time supplied by the client. Iceberg applies `day(start_time)` through the partition field `start_time_day`, producing paths such as `data/start_time_day=2026-11-17/`. Hudi and Parquet use `date=2026-11-17/`; Hudi rows also carry the day in a `date` string column, since Hudi partitions on a column.
 
 SpurDB converts the client's Unix nanoseconds to a timestamp in microseconds. The timestamp stays a timestamp in the table; only the partition path renders its UTC date as `YYYY-MM-DD`. `written_at` records when SpurDB processed the write request and does not determine the partition.
 
@@ -208,6 +208,6 @@ SpurDB uses Arrow types in memory and Parquet types in storage; the table below 
 | Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` | `array<record<key: string, value: string>>`, one entry for each key |
 | json | `Utf8` holding a JSON object (`{"input":12,"total":12}`) | `string` | `string` |
 
-A Hudi table stores a map as its list of entries because hudi-rs does not write map columns; Spark's `map_from_entries` turns the list back into a map. Its rows also carry the five `_hoodie_*` meta columns and the `date` partition column.
+Hudi stores a map as a list of entries because hudi-rs does not write map columns; Spark's `map_from_entries` restores it. Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
 
 Timestamps are truncated from the span's nanoseconds to microseconds.

@@ -18,7 +18,7 @@ SpurDB stores AI agent traces as open tables on object storage. Agents send trac
 
 SpurDB is an open-source database for the data AI agents produce and consume. It stores agent traces: the LLM calls, retrievals, embeddings, agent actions and tool calls an agent makes while it handles a request. It ships as one binary, `spurdb`, which runs three services:
 
-- The **writer** accepts OpenTelemetry traces over OTLP/HTTP. It validates and transforms incoming spans, preserving inputs and outputs, model and tool calls, token usage, cost, and metadata supplied by supported instrumentation. It batches spans into Parquet files and commits them to an Iceberg table on local disk or in an object-storage bucket. It can be configured to write standalone Parquet files when the Iceberg format is not wanted, or an [Apache Hudi table](docs/configurations.md#hudi-table) in a build with the `hudi` feature, which the query service does not read.
+- The **writer** accepts OpenTelemetry traces over OTLP/HTTP. It validates and transforms incoming spans, preserving inputs and outputs, model and tool calls, token usage, cost, and metadata supplied by supported instrumentation. It batches spans into Parquet files and commits them to an Iceberg table on local disk or in an object-storage bucket. It can instead write an [Apache Hudi table](docs/configurations.md#hudi-table), in a build with the `hudi` feature (the query service does not read it), or standalone Parquet files.
 - The **query service** answers SQL over an Arrow Flight SQL endpoint, for ADBC and JDBC clients. Query backends are pluggable, and embedded DuckDB 2.0 is the one supported today. The service caches Parquet data in memory and on local disk by default and does not cache query results. For Iceberg, it caches snapshot scan metadata and refreshes the catalog in the background every second by default.
 - The **UI** is a trace explorer in the browser. It lists traces and individual spans, shows their inputs and outputs, and shows token usage and cost when available.
 
@@ -437,14 +437,14 @@ To store tables in object storage, replace the default command with `start-serve
 
 - **No authentication.** The write endpoint, the SQL endpoint and the UI need no credentials, and every caller can read every trace. Restrict who can reach them at the network; see [access](docs/configurations.md#access).
 - **Traces only.** SpurDB answers OTLP metrics and logs exports with `501`, and it has no OTLP/gRPC listener.
-- **No compaction.** SpurDB does not yet compact the files it writes: each flush adds new Parquet files, so a long-lived Iceberg table needs periodic compaction by an engine with Iceberg maintenance support, such as Spark. A Hudi table likewise needs its table services run from another engine.
+- **No compaction.** SpurDB does not yet compact the files it writes: each flush adds new Parquet files, so a long-lived Iceberg table needs periodic compaction by an engine with Iceberg maintenance support, such as Spark. Hudi tables likewise need table services from another engine.
 - **Read-only SQL.** The query service accepts `SELECT` and `EXPLAIN` with a fixed set of functions.
 - **Some OTLP fields are not stored**, including span links and span kind. See [trace table attributes](docs/storage-and-data-models.md#trace-table-attributes).
 
 ## Docs
 
 - [configurations.md](docs/configurations.md): service configuration reference
-- [storage-and-data-models.md](docs/storage-and-data-models.md): where traces are stored (Iceberg, Parquet or Hudi, catalogs, partitions), traces and spans, the trace table columns and attribute mappings
+- [storage-and-data-models.md](docs/storage-and-data-models.md): where traces are stored (Iceberg, Hudi, or Parquet, catalogs, partitions), traces and spans, the trace table columns and attribute mappings
 - [benchmarks.md](docs/benchmarks.md): writer and query results, setup and methodology
 
 ## Contributing

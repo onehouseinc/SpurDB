@@ -515,7 +515,7 @@ fn table_format() -> Result<TableFormat, ConfigError> {
         other => Err(ConfigError::Invalid {
             var: VAR,
             expected: if cfg!(feature = "hudi") {
-                "iceberg, parquet or hudi"
+                "iceberg, hudi or parquet"
             } else {
                 "iceberg or parquet; hudi needs a build with the `hudi` feature"
             },

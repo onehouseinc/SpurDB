@@ -68,8 +68,7 @@ fn map_as_entries(column: &ArrayRef) -> Result<ArrayRef, arrow::error::ArrowErro
     Ok(Arc::new(list))
 }
 
-/// The trace columns, maps as lists of `key`/`value` entries, then the partition column,
-/// which Hudi stores in the data files.
+/// Trace columns with maps as entry lists, then the partition column.
 pub fn table_schema(version: SchemaVersion) -> SchemaRef {
     let mut fields: Vec<Arc<Field>> = crate::common::schema::arrow_schema(version)
         .fields()
@@ -100,8 +99,7 @@ fn codec(compression: Compression) -> &'static str {
     }
 }
 
-/// hudi-rs adds the environment's storage options under their full names, so an option given
-/// under a short name such as `region` takes the full name to replace the environment's.
+/// hudi-rs adds environment options under full names (`aws_region`); ours must use them to win.
 fn full_option_name(scheme: &str, key: &str) -> String {
     use object_store::{aws::AmazonS3ConfigKey, azure::AzureConfigKey, gcp::GoogleConfigKey};
     let key = key.to_ascii_lowercase();
@@ -180,10 +178,9 @@ impl HudiWriter {
                     .with_record_key_fields(RECORD_KEY_FIELDS)
                     .with_partition_fields([crate::writer::partition::COLUMN])
                     .with_ordering_fields([ORDERING_FIELD])
-                    // With hudi-rs's metadata table a commit takes longer the more commits came
-                    // before it; without one it stays flat, and readers list the day folders.
+                    // hudi-rs MDT commit time grows with the commit count; without it, it is flat.
                     .with_metadata_table_enabled(false)
-                    // Instants must not depend on the host's zone or repeat an hour at a DST change.
+                    // Host-independent instants, with no repeated hour at a DST change.
                     .with_option("hoodie.table.timeline.timezone", "UTC")
                     .with_option(VERSION_METADATA_KEY, schema_version.as_str())
                     .create()
