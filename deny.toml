@@ -29,6 +29,6 @@ exceptions = [
     # Weak copyleft in the development-only profiler. CDDL section 3.1:
     # binaries must tell recipients where its source is; about.hbs prints that.
     { crate = "inferno", allow = ["CDDL-1.0"] },
-    # bzip2 codec in hudi-core's Avro reader; linked only with the `hudi` feature.
+    # bzip2 codec in hudi-core's Avro reader, linked through the `hudi` feature.
     { crate = "libbz2-rs-sys", allow = ["bzip2-1.0.6"] },
 ]

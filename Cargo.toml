@@ -16,8 +16,8 @@ keywords = ["opentelemetry", "otlp", "tracing", "iceberg", "parquet"]
 categories = ["database-implementations", "development-tools::debugging"]
 
 [features]
-# What `cargo install spurdb` builds: the server with DuckDB compiled in and the trace explorer.
-default = ["duckdb-bundled", "dashboard"]
+# What `cargo install spurdb` builds: the server with DuckDB compiled in, the trace explorer and Hudi.
+default = ["duckdb-bundled", "dashboard", "hudi"]
 # In-process sampling profiler, opt-in. Off by default so the shipped binary
 # carries no profiler.
 profile = ["dep:pprof"]
@@ -36,7 +36,7 @@ duckdb-engine = ["read", "dep:duckdb", "dep:ctor", "arrow/ffi"]
 duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
-# Hudi table format via hudi-rs. Off by default: it adds arrow 59, parquet 59 and Lance.
+# Hudi table format via hudi-rs. It adds arrow 59, parquet 59 and Lance to the build.
 hudi = ["dep:hudi-core", "dep:arrow59", "arrow/ffi"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.

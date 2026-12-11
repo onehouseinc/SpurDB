@@ -30,7 +30,7 @@ COPY .cargo ./.cargo
 RUN mkdir -p src/bin \
  && echo '' > src/lib.rs \
  && echo 'fn main() {}' > src/bin/spurdb.rs \
- && cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc \
+ && cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc,hudi \
  && rm -rf src
 
 COPY src ./src
@@ -50,7 +50,7 @@ RUN npm run build
 FROM build AS server-build
 # rust-embed reads dashboard/dist at compile time; without it the binary serves a "not built" page.
 COPY --from=dashboard-build /dashboard/dist ./dashboard/dist
-RUN cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc
+RUN cargo build --release --bin spurdb --features duckdb-bundled,dashboard,jemalloc,hudi
 
 # ── licenses: THIRD-PARTY-LICENSES for every binary in the image ────────────
 FROM build AS licenses
