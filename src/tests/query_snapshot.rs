@@ -103,7 +103,13 @@ async fn snapshots_prune_partitions_pin_old_queries_and_survive_refresh_failure(
     )
     .unwrap();
     let db = Arc::new(Mutex::new(conn));
-    let snapshots = Snapshots::new(Arc::clone(&catalog), table.clone(), Arc::clone(&db));
+    let snapshots = Snapshots::new(
+        Table::Iceberg {
+            catalog: Arc::clone(&catalog),
+            table: table.clone(),
+        },
+        Arc::clone(&db),
+    );
     let old = snapshots.reload().await.unwrap();
     assert!(
         Arc::ptr_eq(&old, &snapshots.reload().await.unwrap()),
@@ -169,4 +175,93 @@ async fn snapshots_prune_partitions_pin_old_queries_and_survive_refresh_failure(
     drop(workers);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "hudi")]
+#[tokio::test(flavor = "multi_thread")]
+async fn hudi_snapshots_pin_old_queries_to_their_commit() {
+    use crate::common::config::{Compression, TableFormat, TableLocation, TableType};
+    let root = std::env::temp_dir().join(format!(
+        "spurdb-hudi-snapshot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let location = TableLocation {
+        storage_path: format!("file://{}", root.display()),
+        options: None,
+        database: "default_db".into(),
+        table_type: TableType::TracesTable,
+        table: "traces_table".into(),
+        format: TableFormat::Hudi,
+    };
+    let writer = crate::writer::hudi::HudiWriter::open(
+        &location,
+        crate::common::schema::SchemaVersion::V1,
+        Compression::Zstd(None),
+    )
+    .await
+    .unwrap();
+    let workers = Workers::with_table_writer(
+        Arc::new(writer),
+        WorkerConfig {
+            threads: 1,
+            max_bytes: 1,
+            max_delay: Duration::from_millis(20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let write = |id: &'static str| {
+        workers.write_spans(
+            vec![Span {
+                trace_id: "trace".into(),
+                span_id: id.into(),
+                start_time_unix_nano: 1_770_757_802_596_000_000,
+                resource_attributes: Arc::new(HashMap::new()),
+                ..Default::default()
+            }],
+            SpanWrite {
+                written_at_micros: 1000,
+                event_bytes: 0,
+                body_bytes: 1,
+            },
+        )
+    };
+    write("one").await.unwrap();
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "INSTALL hudi FROM community; LOAD hudi; INSTALL json; LOAD json; SET GLOBAL TimeZone = 'UTC';",
+    )
+    .unwrap();
+    let db = Arc::new(Mutex::new(conn));
+    let snapshots = Snapshots::new(
+        Table::Hudi {
+            location: location.local_path().unwrap(),
+        },
+        Arc::clone(&db),
+    );
+    let old = snapshots.reload().await.unwrap();
+    assert!(
+        Arc::ptr_eq(&old, &snapshots.reload().await.unwrap()),
+        "an unchanged timeline must reuse the pinned snapshot"
+    );
+    write("two").await.unwrap();
+    let new = snapshots.reload().await.unwrap();
+    assert_ne!(old.metadata, new.metadata);
+    let count = |body: &str| -> i64 {
+        db.lock()
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM ({body})"), [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count(&old.body),
+        1,
+        "a query pinned before refresh keeps its commit"
+    );
+    assert_eq!(count(&new.body), 2);
+    let _ = std::fs::remove_dir_all(&root);
 }

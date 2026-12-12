@@ -22,7 +22,7 @@ mod gcs;
 mod prebuilt;
 pub(crate) mod snapshot;
 
-use snapshot::{Published, Refresher, Snapshots};
+use snapshot::{Published, Refresher, Snapshots, Table};
 
 pub enum Source {
     Iceberg {
@@ -32,10 +32,14 @@ pub enum Source {
     Parquet {
         location: String,
     },
+    #[cfg(feature = "hudi")]
+    Hudi {
+        location: String,
+    },
 }
 
 enum Backing {
-    Iceberg(Arc<Snapshots>),
+    Snapshots(Arc<Snapshots>),
     Parquet { location: String },
 }
 
@@ -198,14 +202,14 @@ fn plan_schema(
 }
 
 enum View {
-    Iceberg(Arc<Published>),
+    Snapshot(Arc<Published>),
     Parquet { glob: String },
 }
 
 impl View {
     fn sql(&self, conn: &duckdb::Connection) -> Result<String, ReadError> {
         let body = match self {
-            Self::Iceberg(published) => published.body.clone(),
+            Self::Snapshot(published) => published.body.clone(),
             Self::Parquet { glob } => {
                 let files: i64 = conn
                     .query_row(
@@ -244,7 +248,7 @@ impl View {
 
     fn bind_shape(&self, conn: &duckdb::Connection) -> Result<(), ReadError> {
         match self {
-            Self::Iceberg(published) => conn
+            Self::Snapshot(published) => conn
                 .execute_batch(&format!(
                     "CREATE OR REPLACE TEMP VIEW traces AS {};",
                     published.shape
@@ -348,8 +352,8 @@ fn run(
     schema_tx: SchemaTx,
     tx: BatchTx,
 ) {
-    let iceberg = matches!(view, View::Iceberg(_));
-    let bound = if schema_only || iceberg {
+    let pinned = matches!(view, View::Snapshot(_));
+    let bound = if schema_only || pinned {
         view.bind_shape(conn)
     } else {
         view.bind(conn)
@@ -362,7 +366,7 @@ fn run(
         let _ = schema_tx.send(plan_schema(conn, sql, hide));
         return;
     }
-    if iceberg {
+    if pinned {
         // The volatile placeholder forces one rebind against this query's pinned snapshot.
         if let Err(e) = conn.execute_batch("CREATE OR REPLACE TEMP TABLE spans_shape AS SELECT * FROM traces LIMIT 0; CREATE OR REPLACE TEMP VIEW traces AS SELECT s.* FROM (SELECT current_database() AS g) p LEFT JOIN temp.spans_shape s ON true WHERE error('spurdb placeholder executed in ' || g) IS NULL;").map_err(engine_err) {
             let _ = schema_tx.send(Err(e));
@@ -376,7 +380,7 @@ fn run(
             return;
         }
     };
-    if iceberg {
+    if pinned {
         if let Err(e) = view.bind(conn) {
             let _ = schema_tx.send(Err(e));
             return;
@@ -667,16 +671,30 @@ impl DuckDbEngine {
                     allowed,
                 )
             }
+            #[cfg(feature = "hudi")]
+            Source::Hudi { location } => {
+                let location = parquet_location(&location)?;
+                let allowed = format!("{location}/");
+                (
+                    Source::Hudi {
+                        location: location.clone(),
+                    },
+                    location,
+                    allowed,
+                )
+            }
         };
         let conn = duckdb::Connection::open_in_memory().map_err(engine_err)?;
         let format = match &source {
-            Source::Iceberg { .. } => "iceberg",
-            Source::Parquet { .. } => "parquet",
+            Source::Iceberg { .. } => "INSTALL iceberg; LOAD iceberg;",
+            Source::Parquet { .. } => "INSTALL parquet; LOAD parquet;",
+            #[cfg(feature = "hudi")]
+            Source::Hudi { .. } => "INSTALL hudi FROM community; LOAD hudi;",
         };
         // ponytail: extensions download at startup; bake them into the image.
         // GLOBAL because query connections are clones, which a session SET misses.
         conn.execute_batch(&format!(
-            "SET allow_persistent_secrets = false; INSTALL {format}; LOAD {format}; INSTALL icu; LOAD icu; INSTALL json; LOAD json; SET GLOBAL TimeZone = 'UTC'; SET GLOBAL threads = {};",
+            "SET allow_persistent_secrets = false; {format} INSTALL icu; LOAD icu; INSTALL json; LOAD json; SET GLOBAL TimeZone = 'UTC'; SET GLOBAL threads = {};",
             crate::common::compute_resources::available_cores().get()
         ))
         .map_err(engine_err)?;
@@ -732,12 +750,13 @@ impl DuckDbEngine {
         );
         let (source, refresher) = match source {
             Source::Iceberg { catalog, table } => {
-                let snapshots = Arc::new(Snapshots::new(catalog, table, Arc::clone(&db)));
-                snapshots.reload().await?;
-                let refresher = (!refresh.is_zero()).then(|| snapshots.refresh(refresh));
-                (Backing::Iceberg(snapshots), refresher)
+                Self::pinned(Table::Iceberg { catalog, table }, &db, refresh).await?
             }
             Source::Parquet { location } => (Backing::Parquet { location }, None),
+            #[cfg(feature = "hudi")]
+            Source::Hudi { location } => {
+                Self::pinned(Table::Hudi { location }, &db, refresh).await?
+            }
         };
         Ok(Self {
             source,
@@ -750,6 +769,17 @@ impl DuckDbEngine {
         })
     }
 
+    async fn pinned(
+        table: Table,
+        db: &Arc<Mutex<duckdb::Connection>>,
+        refresh: std::time::Duration,
+    ) -> Result<(Backing, Option<Refresher>), ReadError> {
+        let snapshots = Arc::new(Snapshots::new(table, Arc::clone(db)));
+        snapshots.reload().await?;
+        let refresher = (!refresh.is_zero()).then(|| snapshots.refresh(refresh));
+        Ok((Backing::Snapshots(snapshots), refresher))
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     pub fn active_queries(&self) -> usize {
         self.active.load(Ordering::SeqCst)
@@ -757,13 +787,13 @@ impl DuckDbEngine {
 
     async fn view(&self) -> Result<View, ReadError> {
         match &self.source {
-            Backing::Iceberg(snapshots) => {
+            Backing::Snapshots(snapshots) => {
                 let published = if self.refresh.is_zero() {
                     snapshots.reload().await?
                 } else {
                     snapshots.current()?
                 };
-                Ok(View::Iceberg(published))
+                Ok(View::Snapshot(published))
             }
             Backing::Parquet { location } => Ok(View::Parquet {
                 glob: format!("{location}/date=*/traces-*.parquet"),
@@ -777,7 +807,7 @@ impl DuckDbEngine {
         let (live, interrupt) = Live::new(conn);
         // DuckDB echoes a path both with and without `file://`.
         let hide = match &view {
-            View::Iceberg(published) => [published.metadata.clone(), self.location.clone()]
+            View::Snapshot(published) => [published.metadata.clone(), self.location.clone()]
                 .map(|p| p.trim_start_matches("file://").to_string()),
             View::Parquet { .. } => [self.location.clone(), format!("file://{}", self.location)],
         };
@@ -868,7 +898,7 @@ mod tests {
         let version: String = conn
             .query_row("SELECT version()", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, "v2.0.0");
+        assert_eq!(version, "v2.0.1");
     }
 
     #[test]
@@ -1072,14 +1102,19 @@ mod tests {
             .unwrap();
         let sql = S3_SECRET.replacen("credential_chain", "credential_chain, VALIDATION 'none'", 1);
         c.execute_batch(&sql).unwrap();
-        let s: String = c
-            .query_row(
-                "SELECT secret_string FROM duckdb_secrets() WHERE type = 's3' AND provider = 'credential_chain'",
-                [],
+        c.execute_batch("CREATE SECRET plain (TYPE s3, PROVIDER credential_chain, VALIDATION 'none', SCOPE 's3://other')")
+            .unwrap();
+        let secret = |name: &str| -> String {
+            c.query_row(
+                "SELECT secret_string FROM duckdb_secrets() WHERE name = ?",
+                [name],
                 |r| r.get(0),
             )
-            .unwrap();
-        assert!(s.contains("'refresh': auto"), "{s}");
+            .unwrap()
+        };
+        let (refreshed, plain) = (secret("__default_s3"), secret("plain"));
+        assert!(refreshed.contains("refresh_info="), "{refreshed}");
+        assert!(!plain.contains("refresh_info="), "{plain}");
     }
 
     #[test]

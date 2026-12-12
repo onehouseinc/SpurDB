@@ -704,3 +704,141 @@ async fn an_unreadable_table_directory_is_an_error_and_not_a_new_table() {
     let error = error.to_string();
     assert!(error.contains("checking for hoodie.properties"), "{error}");
 }
+
+#[cfg(feature = "duckdb-engine")]
+mod reads {
+    use super::*;
+    use arrow::array::MapArray;
+    use futures::TryStreamExt;
+    use spurdb::query_service::duckdb_engine::{DuckDbEngine, Source};
+    use spurdb::query_service::QueryEngine;
+
+    async fn engine(
+        location: &TableLocation,
+    ) -> Result<DuckDbEngine, spurdb::query_service::ReadError> {
+        DuckDbEngine::new(Source::Hudi {
+            location: location.local_path().unwrap(),
+        })
+        .await
+    }
+
+    async fn query(engine: &DuckDbEngine, sql: &str) -> Vec<RecordBatch> {
+        engine
+            .query(sql)
+            .await
+            .expect("query")
+            .batches
+            .try_collect()
+            .await
+            .expect("stream")
+    }
+
+    fn attributes(batches: &[RecordBatch], span_id: &str) -> Vec<(String, String)> {
+        for batch in batches {
+            let ids = strings(std::slice::from_ref(batch), "span_id");
+            let Some(row) = ids.iter().position(|id| id == span_id) else {
+                continue;
+            };
+            let map = batch
+                .column_by_name("attributes")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .expect("attributes is a MAP");
+            let entries = map.value(row);
+            let keys = arrow::compute::cast(entries.column(0), &DataType::Utf8).unwrap();
+            let values = arrow::compute::cast(entries.column(1), &DataType::Utf8).unwrap();
+            let (keys, values) = (keys.as_string::<i32>(), values.as_string::<i32>());
+            return (0..keys.len())
+                .map(|i| (keys.value(i).to_string(), values.value(i).to_string()))
+                .collect();
+        }
+        panic!("no span {span_id}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_query_service_reads_committed_spans_with_maps_restored() {
+        let (_dir, location) = location("read");
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        let empty = engine(&location)
+            .await
+            .expect("engine on a table with no commit");
+        let empty_schema = query(&empty, "SELECT * FROM traces").await;
+        assert!(empty_schema.iter().all(|b| b.num_rows() == 0));
+        let shape = empty
+            .query("SELECT * FROM traces")
+            .await
+            .expect("query")
+            .schema;
+
+        write(&workers, vec![span("a", 0), span("b", 1)]).await;
+        let engine = engine(&location).await.expect("engine");
+        let result = engine.query("SELECT * FROM traces").await.expect("query");
+        assert_eq!(
+            result.schema.fields(),
+            shape.fields(),
+            "a committed table has the same columns and types as an empty one"
+        );
+        let batches: Vec<RecordBatch> = result.batches.try_collect().await.expect("stream");
+        assert_eq!(
+            rows(&batches, &["span_id"]),
+            vec![vec!["a".to_string()], vec!["b".to_string()]]
+        );
+        assert!(batches[0]
+            .schema()
+            .field_with_name("_hoodie_record_key")
+            .is_err());
+        let attrs = attributes(&batches, "a");
+        assert!(
+            attrs.contains(&("http.route".to_string(), "/a".to_string())),
+            "{attrs:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_query_service_picks_up_a_later_commit() {
+        let (_dir, location) = location("read-later");
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0)]).await;
+        let engine = engine(&location).await.expect("engine");
+        assert_eq!(
+            rows(
+                &query(&engine, "SELECT span_id FROM traces").await,
+                &["span_id"]
+            )
+            .len(),
+            1
+        );
+        write(&workers, vec![span("b", 0)]).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while query(&engine, "SELECT span_id FROM traces")
+                .await
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>()
+                != 2
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("background refresh must publish the new commit");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_query_service_refuses_another_schema_version() {
+        let (_dir, location) = location("read-version");
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0)]).await;
+        let path = table_dir(&location).join(".hoodie/hoodie.properties");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("spurdb.schema-version=V1"), "{text}");
+        std::fs::write(
+            &path,
+            text.replace("spurdb.schema-version=V1", "spurdb.schema-version=V2"),
+        )
+        .unwrap();
+        let err = engine(&location).await.err().expect("refused");
+        assert!(format!("{err:?}").contains("schema version"), "{err:?}");
+    }
+}

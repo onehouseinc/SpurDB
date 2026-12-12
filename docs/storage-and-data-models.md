@@ -210,6 +210,6 @@ SpurDB uses Arrow types in memory and Parquet types in storage; the table below 
 | Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` | `array<record<key: string, value: string>>`, one entry for each key |
 | json | `Utf8` holding a JSON object (`{"input":12,"total":12}`) | `string` | `string` |
 
-Hudi stores a map as a list of entries because hudi-rs does not write map columns; Spark's `map_from_entries` restores it. Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
+Hudi stores a map as a list of entries because hudi-rs does not write map columns; `map_from_entries` (Spark or DuckDB) restores it, and the query service does. Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
 
 Timestamps are truncated from the span's nanoseconds to microseconds.

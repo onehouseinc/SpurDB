@@ -120,11 +120,13 @@ A write request returns `200` after its data files and recovery markers are dura
 
 ## Hudi table
 
-`SPURDB_TABLE_FORMAT=hudi` writes an [Apache Hudi](https://hudi.apache.org) copy-on-write table through [hudi-rs](https://github.com/apache/hudi-rs). The query service does not read Hudi tables, so run the writer alone and query with a Hudi reader such as Spark or hudi-rs:
+`SPURDB_TABLE_FORMAT=hudi` writes an [Apache Hudi](https://hudi.apache.org) copy-on-write table through [hudi-rs](https://github.com/apache/hudi-rs). The query service reads the latest completed commit through DuckDB's [`hudi` community extension](https://duckdb.org/community_extensions/extensions/hudi), installed at startup, and picks up new commits every `SPURDB_QUERY_CATALOG_PRE_FETCH_MS`:
 
 ```bash
-SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path s3://my-bucket/spurdb
+SPURDB_TABLE_FORMAT=hudi spurdb start-server --storage-path s3://my-bucket/spurdb
 ```
+
+Reading a Hudi table needs a platform the extension is built for (Linux amd64 and arm64, macOS arm64). The extension lists and reads the table with its own S3 client, which takes credentials from the `AWS_*` environment, web identity or the instance role, not from an AWS profile. Filters on `start_time` do not prune Hudi partitions, and `count(*)` and top-N queries read every row; Iceberg answers these from metadata.
 
 A request returns `200` once the Hudi commit containing its spans completes; flushes that queue during a commit go into the next one. hudi-rs uploads the files inside the commit, so `SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS` does not apply, and on a local path it does not fsync before the commit returns.
 
@@ -164,7 +166,7 @@ A request returns `200` once the Hudi commit containing its spans completes; flu
 | `SPURDB_QUERY_TIMEOUT_MS` | `60000` | Timeout for each planning or execution call |
 | `SPURDB_QUERY_MAX_ROWS` | `1000000` | Most rows a query returns |
 | `SPURDB_MAX_CONCURRENT_QUERIES` | `128` | Queries planned or executed at once. Static metadata calls are exempt |
-| `SPURDB_QUERY_CATALOG_PRE_FETCH_MS` | `1000` | How often the Iceberg catalog is refreshed in the background. `0` resolves it on every call. A failed refresh keeps the last good snapshot |
+| `SPURDB_QUERY_CATALOG_PRE_FETCH_MS` | `1000` | How often the Iceberg catalog or the Hudi timeline is refreshed in the background. `0` resolves it on every call. A failed refresh keeps the last good snapshot |
 | `SPURDB_QUERY_FILE_CACHING_ENABLED` | `on` | Caches Parquet data in memory and on disk |
 | `SPURDB_QUERY_CACHE_DIR` | `./spurdb-read-cache` | Cache and spill directory, one per query service, preferably on NVMe. The Docker image sets `/tmp/spurdb-read-cache` |
 | `SPURDB_QUERY_CACHE_MEMORY_BYTES` | 10% of effective memory | Memory for cached file blocks, rounded down to 1 MiB blocks. Minimum 1 MiB |

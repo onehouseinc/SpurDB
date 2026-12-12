@@ -289,7 +289,13 @@ pub struct ReadConfig {
 #[derive(Debug, Clone)]
 pub enum ReadSource {
     Iceberg(IcebergConfig),
-    Parquet { location: String },
+    Parquet {
+        location: String,
+    },
+    #[cfg(feature = "hudi")]
+    Hudi {
+        location: String,
+    },
 }
 
 pub const DEFAULT_READ_MAX_CONCURRENT: usize = 128;
@@ -297,14 +303,6 @@ pub const DEFAULT_READ_MAX_CONCURRENT: usize = 128;
 pub fn read_config_from_env(storage_path: &str) -> Result<ReadConfig, ConfigError> {
     let addr = string("SPURDB_QUERY_HOST", "0.0.0.0:8815");
     let table = TableLocation::from_env(storage_path)?;
-    #[cfg(feature = "hudi")]
-    if table.format == TableFormat::Hudi {
-        return Err(ConfigError::Invalid {
-            var: "SPURDB_TABLE_FORMAT",
-            expected: "iceberg or parquet for the query service; start a Hudi table with --services writer",
-            got: "hudi".to_string(),
-        });
-    }
     let source = match iceberg_config(&table)? {
         // `memory` is the write server's own heap, invisible to a second process.
         Some(ice) if ice.catalog == CatalogKind::Memory => {
@@ -316,6 +314,13 @@ pub fn read_config_from_env(storage_path: &str) -> Result<ReadConfig, ConfigErro
         }
         Some(ice) => ReadSource::Iceberg(ice),
         None => parquet_source(&table)?,
+    };
+    #[cfg(feature = "hudi")]
+    let source = match source {
+        ReadSource::Parquet { location } if table.format == TableFormat::Hudi => {
+            ReadSource::Hudi { location }
+        }
+        other => other,
     };
     Ok(ReadConfig {
         schema_version: schema_version()?,
@@ -333,7 +338,7 @@ fn parquet_source(table: &TableLocation) -> Result<ReadSource, ConfigError> {
         return Err(ConfigError::Invalid {
             var: STORAGE_PATH,
             expected:
-                "s3://<bucket>/<prefix>, gs://<bucket>/<prefix> or a local path when SPURDB_TABLE_FORMAT=parquet is queried",
+                "s3://<bucket>/<prefix>, gs://<bucket>/<prefix> or a local path when a Parquet or Hudi table is queried",
             got: table.storage_path.clone(),
         });
     }
@@ -1741,7 +1746,7 @@ mod tests {
 
     #[cfg(feature = "hudi")]
     #[test]
-    fn hudi_is_a_writer_only_format_without_a_zstd_level() {
+    fn hudi_takes_no_zstd_level_and_is_read_from_its_table_path() {
         let with = |compression: &'static str| {
             with_env(
                 &[
@@ -1771,12 +1776,18 @@ mod tests {
         .to_string();
         assert!(err.contains("SPURDB_TRACE_ID_BLOOM_FILTER"), "{err}");
 
-        let err = with_env(&[("SPURDB_TABLE_FORMAT", "hudi")], || {
+        let read = with_env(&[("SPURDB_TABLE_FORMAT", "hudi")], || {
             read_config_from_env(&storage())
         })
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("--services writer"), "{err}");
+        .unwrap();
+        let ReadSource::Hudi { location } = read.source else {
+            panic!("want Hudi, got {:?}", read.source);
+        };
+        let sink = with("zstd").unwrap().sink;
+        assert_eq!(
+            location,
+            sink.table.local_path().unwrap_or_else(|| sink.table.path())
+        );
     }
 
     #[test]
@@ -2124,7 +2135,7 @@ mod tests {
     fn parquet_location(cfg: ReadConfig) -> String {
         match cfg.source {
             ReadSource::Parquet { location } => location,
-            ReadSource::Iceberg(_) => panic!("want Parquet"),
+            other => panic!("want Parquet, got {other:?}"),
         }
     }
 
