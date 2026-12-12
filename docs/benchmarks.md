@@ -79,7 +79,7 @@ Both patterns include the day predicates shown in [Workload and validation](#wor
 
 ### Trace ID bloom filters
 
-Every data file carries a Parquet bloom filter on `trace_id` with a 1% false-positive probability. Trace IDs are effectively random, so a file's `min`/`max` statistics cannot skip it for an equality lookup; the filter lets the reader skip a row group when it proves the trace is absent.
+New data files carry a Parquet bloom filter on `trace_id` with a 1% false-positive probability. Trace IDs are effectively random, so a file's `min`/`max` statistics cannot skip it for an equality lookup; the filter lets the reader skip a row group when it proves the trace is absent.
 
 On a local synthetic table of 1,000,000 spans with random 128-bit trace IDs, in 100 ZSTD Parquet files of 10,000 spans each (253 MB), the filter added 0.3 MB (0.12%) to the files and 9% to encode time. A warm `SELECT count(input) FROM read_parquet(…) WHERE trace_id = '…'` over all 100 files took 13.5 ms without the filter and 6.9 ms with it (49% lower, median of 10 runs). DuckDB scanned 1 of 100 row groups and read 3.1 MB instead of 50.6 MB. This is a local, warm-cache measurement of the filter itself; it is not directly comparable to the S3 numbers above.
 
