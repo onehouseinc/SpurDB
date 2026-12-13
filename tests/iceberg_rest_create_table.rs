@@ -1,7 +1,7 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! SpurDB asks a REST catalog to create the table we expect.
+//! Creates the expected traces table in a REST catalog.
 
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +56,7 @@ async fn fake_rest_catalog() -> (String, Seen) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rest_create_table_sends_the_expected_table() {
+async fn creates_the_expected_traces_table() {
     let (uri, seen) = fake_rest_catalog().await;
     let warehouse = std::env::temp_dir().join("spurdb-rest-create-table");
     let cfg = temp_env::with_vars(
