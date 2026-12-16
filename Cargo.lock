@@ -3112,9 +3112,8 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hudi-core"
-version = "0.7.0-rc.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0821e4a2f16bffcc14e8a940c8baec19ca08d3757d94ef261154150b5de7aefd"
+version = "0.8.0-dev"
+source = "git+https://github.com/apache/hudi-rs?rev=de967b106471849b557cfd33deddfa2d63a84ba0#de967b106471849b557cfd33deddfa2d63a84ba0"
 dependencies = [
  "apache-avro",
  "apache-avro-derive",
@@ -7118,6 +7117,7 @@ dependencies = [
  "tracing-subscriber",
  "typetag",
  "url",
+ "uuid",
 ]
 
 [[package]]

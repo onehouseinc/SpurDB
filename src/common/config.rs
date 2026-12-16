@@ -81,6 +81,9 @@ pub struct SinkConfig {
     /// `SPURDB_TRACE_ID_BLOOM_FILTER`. Off by default: the filter adds bytes and encode time.
     pub trace_id_bloom_filter: bool,
     pub iceberg: Option<IcebergConfig>,
+    /// `SPURDB_HUDI_COMMIT_INTERVAL_MS`: how often a Hudi table's open instant completes.
+    #[cfg(feature = "hudi")]
+    pub hudi_commit_interval: Duration,
     /// `SPURDB_MULTIPART_THRESHOLD_BYTES`. Multipart loses `PutMode::Create`.
     pub multipart_threshold_bytes: Option<usize>,
 }
@@ -221,6 +224,11 @@ impl Config {
                 compression,
                 trace_id_bloom_filter,
                 iceberg: iceberg_config(&table)?,
+                #[cfg(feature = "hudi")]
+                hudi_commit_interval: Duration::from_millis(parse(
+                    "SPURDB_HUDI_COMMIT_INTERVAL_MS",
+                    2_000u64,
+                )?),
                 table,
                 multipart_threshold_bytes: multipart_threshold()?,
             },
@@ -1071,6 +1079,7 @@ mod tests {
             "SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS",
             "SPURDB_EXPORT_TRACES_SAMPLE_RATIO",
             "SPURDB_MULTIPART_THRESHOLD_BYTES",
+            "SPURDB_HUDI_COMMIT_INTERVAL_MS",
         ];
         let saved: Vec<(&str, Option<String>)> =
             ALL.iter().map(|v| (*v, std::env::var(v).ok())).collect();
@@ -1777,6 +1786,21 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("--services writer"), "{err}");
+    }
+
+    #[cfg(feature = "hudi")]
+    #[test]
+    fn the_hudi_commit_interval_defaults_to_two_seconds_and_refuses_zero() {
+        let interval = |value: &'static str| {
+            with_env(&[("SPURDB_HUDI_COMMIT_INTERVAL_MS", value)], || {
+                Config::from_env(&storage()).map(|config| config.sink.hudi_commit_interval)
+            })
+        };
+        assert_eq!(interval("").unwrap(), Duration::from_secs(2));
+        assert_eq!(interval("500").unwrap(), Duration::from_millis(500));
+        let err = interval("0").unwrap_err().to_string();
+        assert!(err.contains("SPURDB_HUDI_COMMIT_INTERVAL_MS"), "{err}");
+        assert!(err.contains("greater than zero"), "{err}");
     }
 
     #[test]

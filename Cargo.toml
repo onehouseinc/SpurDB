@@ -37,7 +37,7 @@ duckdb-bundled = ["duckdb-engine", "duckdb/bundled"]
 # Trace explorer library: a Flight SQL client. This feature alone needs no DuckDB.
 dashboard = ["read", "dep:toml", "dep:rust-embed", "dep:mime_guess"]
 # Hudi table format via hudi-rs. It adds arrow 59, parquet 59 and Lance to the build.
-hudi = ["dep:hudi-core", "dep:arrow59", "arrow/ffi"]
+hudi = ["dep:hudi-core", "dep:arrow59", "dep:uuid", "arrow/ffi"]
 # Makes the internal modules public for integration tests, via the self dev-dependency
 # below. Never enable it in a shipped build. See docs/crate-layout.md.
 test-util = []
@@ -99,8 +99,11 @@ reqsign-aws-v4 = "3.3"
 
 # hudi-core is on arrow 59, the rest of the tree on 58 (see arrow_bridge.rs). No default
 # features: RocksDB is only for merge-on-read spilling.
-hudi-core = { version = "=0.7.0-rc.1", default-features = false, optional = true }
+# Staged write handles from https://github.com/apache/hudi-rs/pull/1212, merged as de967b106471849b557cfd33deddfa2d63a84ba0.
+hudi-core = { git = "https://github.com/apache/hudi-rs", rev = "de967b106471849b557cfd33deddfa2d63a84ba0", default-features = false, optional = true }
 arrow59 = { package = "arrow", version = "59.2", default-features = false, features = ["ffi"], optional = true }
+# Java-style Hudi file ids.
+uuid = { version = "1.24", features = ["v4"], optional = true }
 
 # Already in the tree via object_store/arrow; direct so multipart parts can be
 # zero-copy Bytes slices rather than per-part Vec copies.

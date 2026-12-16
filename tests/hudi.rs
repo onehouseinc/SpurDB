@@ -54,7 +54,11 @@ async fn open(
     location: &TableLocation,
     compression: Compression,
 ) -> Result<(Arc<HudiWriter>, Workers), SinkError> {
-    let writer = Arc::new(HudiWriter::open(location, SchemaVersion::V1, compression).await?);
+    // Commits only when a test asks, so what is committed is deterministic.
+    let commit_interval = Duration::from_secs(3600);
+    let writer = Arc::new(
+        HudiWriter::open(location, SchemaVersion::V1, compression, commit_interval).await?,
+    );
     let workers = Workers::with_table_writer(
         writer.clone(),
         WorkerConfig {
@@ -92,6 +96,12 @@ async fn write(workers: &Workers, spans: Vec<Span>) {
         body_bytes: 64,
     };
     workers.write_spans(spans, request).await.unwrap();
+}
+
+/// The rows committed once the open instant completes.
+async fn committed(writer: &HudiWriter) -> Vec<RecordBatch> {
+    writer.commit_pending().await.unwrap();
+    writer.read_all().await.unwrap()
 }
 
 fn strings(batches: &[RecordBatch], column: &str) -> Vec<String> {
@@ -149,8 +159,7 @@ async fn an_acked_write_is_committed_with_hudi_keys_in_day_partitions() {
     let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
     write(&workers, vec![span("a", 0), span("b", 1)]).await;
 
-    // No wait: the ack is the commit.
-    let batches = writer.read_all().await.unwrap();
+    let batches = committed(&writer).await;
     let columns = [
         "span_id",
         "_hoodie_record_key",
@@ -241,6 +250,7 @@ async fn a_restarted_writer_appends_to_the_existing_table() {
         let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
         write(&workers, vec![span(id, 0)]).await;
     }
+    // Each writer stops without committing; the next one completes its instant at open.
     let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
     let batches = writer.read_all().await.unwrap();
     assert_eq!(rows(&batches, &["span_id"]), [["a"], ["b"]]);
@@ -272,6 +282,50 @@ async fn a_table_without_this_writers_schema_version_is_refused() {
     }
 }
 
+fn files_relative(dir: &Path, under: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .flat_map(|path| {
+            if path.is_dir() {
+                files_relative(&path, under)
+            } else {
+                vec![path.strip_prefix(under).unwrap().to_path_buf()]
+            }
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_the_metadata_table_enabled_is_refused_before_its_timeline_changes() {
+    let (_dir, location) = location("mdt");
+    {
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0)]).await;
+    }
+    let dir = table_dir(&location);
+    let file = dir.join(".hoodie/hoodie.properties");
+    let original = std::fs::read_to_string(&file).unwrap();
+    // What a Java or Spark table service with default configs writes.
+    let partitions = "hoodie.table.metadata.partitions=column_stats,files,partition_stats\n";
+    for enabled in [partitions, "hoodie.metadata.enable=true\n"] {
+        std::fs::write(&file, format!("{original}{enabled}")).unwrap();
+        let before = files_relative(&dir, &dir);
+        let Err(error) = open(&location, Compression::Zstd(None)).await else {
+            panic!("opened a table with {enabled}");
+        };
+        let error = error.to_string();
+        assert!(error.contains("metadata table is enabled"), "{error}");
+        assert!(error.contains("hoodie.metadata.enable=false"), "{error}");
+        assert_eq!(files_relative(&dir, &dir), before, "{enabled}");
+    }
+    std::fs::write(&file, original).unwrap();
+    let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    assert_eq!(span_ids(&writer).await, ["a"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_writes_are_each_acked_and_stored_once() {
     let (_dir, location) = location("concurrent");
@@ -287,7 +341,7 @@ async fn concurrent_writes_are_each_acked_and_stored_once() {
     for write in writes {
         write.await.unwrap();
     }
-    let batches = writer.read_all().await.unwrap();
+    let batches = committed(&writer).await;
     let expected: Vec<Vec<String>> = ids.into_iter().map(|id| vec![id]).collect();
     assert_eq!(rows(&batches, &["span_id"]), expected);
 }
@@ -336,7 +390,7 @@ async fn a_map_is_stored_as_its_entries_and_a_missing_map_as_null() {
     write(&workers, spans).await;
 
     let mut stored = Vec::new();
-    for batch in writer.read_all().await.unwrap() {
+    for batch in committed(&writer).await {
         let attributes = batch.column_by_name("attributes").unwrap().as_list::<i32>();
         let span_ids = strings(std::slice::from_ref(&batch), "span_id");
         for (row, id) in span_ids.into_iter().enumerate() {
@@ -430,7 +484,7 @@ async fn try_write(workers: &Workers, id: &str) -> Result<(), SinkError> {
 }
 
 async fn span_ids(writer: &HudiWriter) -> Vec<String> {
-    let mut ids = strings(&writer.read_all().await.unwrap(), "span_id");
+    let mut ids = strings(&committed(writer).await, "span_id");
     ids.sort();
     ids
 }
@@ -441,58 +495,385 @@ fn timeline(location: &TableLocation, suffix: &str) -> usize {
 
 const DAY: &str = "date=2026-02-10";
 
-/// Fails before the instant is requested (timeline locked) and after (day folder locked).
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_commit_is_not_acked_and_its_retry_stores_the_span_once() {
-    for (tag, locked, rollbacks) in [("fence", ".hoodie/timeline", 0), ("data", DAY, 1)] {
-        let (_dir, location) = location(tag);
-        let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
-        write(&workers, vec![span("a", 0)]).await;
+/// Files below `dir`; deleting objects on local disk leaves their directories.
+fn files_under(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .map(|entry| entry.unwrap().path())
+            .map(|path| if path.is_dir() { files_under(&path) } else { 1 })
+            .sum()
+    })
+}
 
-        let Some(lock) = Locked::new(table_dir(&location).join(locked), 0o555) else {
-            return;
-        };
-        let refused = try_write(&workers, "b").await;
-        drop(lock);
-        assert!(
-            matches!(refused, Err(SinkError::Flush(_))),
-            "{tag}: {refused:?}"
-        );
-        assert_eq!(span_ids(&writer).await, ["a"], "{tag}");
-        assert_eq!(workers.buffered_bytes(), 0, "{tag}");
-
-        try_write(&workers, "b").await.unwrap();
-        assert_eq!(span_ids(&writer).await, ["a", "b"], "{tag}");
-        assert_eq!(timeline(&location, ".rollback"), rollbacks, "{tag}");
-        assert_eq!(timeline(&location, ".commit"), 2, "{tag}");
-        let files = files_ending(&table_dir(&location).join(DAY), ".parquet");
-        assert_eq!(files.len(), 2, "{tag}: {files:?}");
-    }
+fn exists(location: &TableLocation, relative: &str) -> bool {
+    table_dir(location).join(relative).exists()
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restarted_writer_rolls_back_the_commit_its_predecessor_left_pending() {
-    let (_dir, location) = location("pending");
-    {
-        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
-        write(&workers, vec![span("a", 0)]).await;
-        let Some(_lock) = Locked::new(table_dir(&location).join(DAY), 0o555) else {
-            return;
-        };
-        try_write(&workers, "lost").await.unwrap_err();
-    }
-    // Requested and never completed: what a writer killed mid-commit leaves behind.
-    assert_eq!(timeline(&location, ".commit.requested"), 2);
-    assert_eq!(timeline(&location, ".commit"), 1);
-
+async fn a_failed_file_write_is_not_acked_and_its_retry_is_stored_once() {
+    let (_dir, location) = location("data");
     let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    write(&workers, vec![span("a", 0)]).await;
+    let Some(lock) = Locked::new(table_dir(&location).join(DAY), 0o555) else {
+        return;
+    };
+    let refused = try_write(&workers, "b").await;
+    drop(lock);
+    assert!(matches!(refused, Err(SinkError::Flush(_))), "{refused:?}");
     assert_eq!(span_ids(&writer).await, ["a"]);
+    assert_eq!(workers.buffered_bytes(), 0);
+
     try_write(&workers, "b").await.unwrap();
     assert_eq!(span_ids(&writer).await, ["a", "b"]);
-    assert_eq!(timeline(&location, ".rollback"), 1);
-    assert_eq!(timeline(&location, ".commit.requested"), 2);
+    assert_eq!(timeline(&location, ".commit"), 2);
+    let files = files_ending(&table_dir(&location).join(DAY), ".parquet");
+    assert_eq!(files.len(), 2, "{files:?}");
+}
+
+/// A file and its record are durable before the commit, so an ack does not wait for the timeline.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ack_does_not_wait_for_the_timeline_and_commits_once_the_timeline_is_writable() {
+    let (_dir, location) = location("fence");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let Some(lock) = Locked::new(table_dir(&location).join(".hoodie/timeline"), 0o555) else {
+        return;
+    };
+    write(&workers, vec![span("a", 0)]).await;
+    writer.commit_pending().await.unwrap_err();
+    write(&workers, vec![span("b", 0)]).await;
+    drop(lock);
+    assert!(writer.read_all().await.unwrap().is_empty());
+    assert_eq!(span_ids(&writer).await, ["a", "b"]);
+    assert_eq!(timeline(&location, ".commit"), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_without_a_record_is_deleted_when_its_instant_completes() {
+    use std::sync::atomic::Ordering::Release;
+    let (_dir, location) = location("unrecorded");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    writer.stop_before_record.store(true, Release);
+    try_write(&workers, "unacked").await.unwrap_err();
+    writer.stop_before_record.store(false, Release);
+    write(&workers, vec![span("acked", 0)]).await;
+    assert_eq!(
+        files_ending(&table_dir(&location).join(DAY), ".parquet").len(),
+        2
+    );
+    assert_eq!(span_ids(&writer).await, ["acked"]);
+    assert_eq!(
+        files_ending(&table_dir(&location).join(DAY), ".parquet").len(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_between_a_file_and_its_record_leaves_the_file_out_at_restart() {
+    use std::sync::atomic::Ordering::Release;
+    let (_dir, location) = location("crash-file");
+    let instant = {
+        let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("acked", 0)]).await;
+        writer.stop_before_record.store(true, Release);
+        try_write(&workers, "unacked").await.unwrap_err();
+        writer.open_instant()
+    };
+    assert_eq!(
+        files_ending(&table_dir(&location).join(DAY), ".parquet").len(),
+        2
+    );
+    assert_eq!(timeline(&location, ".commit"), 0);
+
+    let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    assert_eq!(
+        strings(&writer.read_all().await.unwrap(), "span_id"),
+        ["acked"]
+    );
+    assert_eq!(
+        files_ending(&table_dir(&location).join(DAY), ".parquet").len(),
+        1
+    );
+    assert_eq!(timeline(&location, ".commit"), 1);
+    assert_eq!(
+        files_under(&table_dir(&location).join(format!(".hoodie/.temp/{instant}"))),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_an_ack_commits_the_span_when_the_writer_restarts() {
+    let (_dir, location) = location("crash-acked");
+    {
+        let (_writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        write(&workers, vec![span("a", 0), span("b", 1)]).await;
+    }
+    assert_eq!(timeline(&location, ".commit"), 0);
+    let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let mut ids = strings(&writer.read_all().await.unwrap(), "span_id");
+    ids.sort();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(timeline(&location, ".commit"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_instant_leaves_hudi_timeline_files_and_no_markers_or_records() {
+    let (_dir, location) = location("layout");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let first = writer.open_instant();
+    write(&workers, vec![span("a", 0)]).await;
+    assert!(exists(&location, &format!(".hoodie/.temp/{first}/{DAY}")));
+    assert!(exists(
+        &location,
+        &format!(".hoodie/.spurdb-staged/{first}")
+    ));
+    writer.commit_pending().await.unwrap();
+    let second = writer.open_instant();
+    assert!(second > first);
+
+    let completed = files_ending(&table_dir(&location).join(".hoodie/timeline"), ".commit");
+    let name = completed[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(completed.len(), 1);
+    assert!(name.starts_with(&format!("{first}_")), "{name}");
+    for instant in [&first, &second] {
+        for suffix in [".commit.requested", ".inflight"] {
+            assert!(exists(
+                &location,
+                &format!(".hoodie/timeline/{instant}{suffix}")
+            ));
+        }
+    }
+    let markers = table_dir(&location).join(format!(".hoodie/.temp/{first}/{DAY}"));
+    assert_eq!(std::fs::read_dir(markers).map_or(0, |dir| dir.count()), 0);
+    let records = table_dir(&location).join(format!(".hoodie/.spurdb-staged/{first}"));
+    assert_eq!(std::fs::read_dir(records).map_or(0, |dir| dir.count()), 0);
+    assert!(exists(
+        &location,
+        &format!("{DAY}/.hoodie_partition_metadata")
+    ));
+
+    let table = hudi_core::table::Table::new(&location.path())
+        .await
+        .unwrap();
+    let commits = table
+        .get_timeline()
+        .get_completed_commits(false)
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].timestamp, first);
+}
+
+/// The span ids in the completed commit of `instant`, from its commit metadata.
+fn committed_files(location: &TableLocation, instant: &str) -> Vec<String> {
+    let timeline = table_dir(location).join(".hoodie/timeline");
+    let commits: Vec<PathBuf> = files_ending(&timeline, ".commit")
+        .into_iter()
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&format!("{instant}_"))
+        })
+        .collect();
+    assert_eq!(commits.len(), 1, "{instant}: {commits:?}");
+    let bytes = std::fs::read(&commits[0]).unwrap();
+    let metadata =
+        hudi_core::metadata::commit::HoodieCommitMetadata::from_avro_bytes(&bytes).unwrap();
+    let mut files: Vec<String> = metadata
+        .partition_to_write_stats
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .filter_map(|stat| stat.path)
+        .collect();
+    files.sort();
+    files
+}
+
+fn data_files(location: &TableLocation) -> Vec<String> {
+    let mut files: Vec<String> = files_ending(&table_dir(location).join(DAY), ".parquet")
+        .into_iter()
+        .map(|path| format!("{DAY}/{}", path.file_name().unwrap().to_string_lossy()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// A flush that takes the open instant while a seal swaps it out is part of that instant's
+/// commit, also when the commit fails once and is retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_taking_the_instant_during_a_seal_is_in_its_commit_after_a_retry() {
+    use spurdb::writer::hudi::transaction::STOP_BEFORE_COMPLETION;
+    use std::sync::atomic::Ordering::Release;
+    let (_dir, location) = location("race");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    write(&workers, vec![span("before", 0)]).await;
+    let sealed = writer.open_instant();
+    let hooks = writer.staging().hooks();
+    let (drained, wait_drained) = std::sync::mpsc::channel::<()>();
+    let wait_drained = Arc::new(std::sync::Mutex::new(Some(wait_drained)));
+    // Waits for the seal to find no file in flight; with the flush counted under the swap
+    // lock the seal cannot get there first, so the wait only ends at its bound.
+    *hooks.in_stage.lock().unwrap() = Some(Box::new(move || {
+        if let Some(wait) = wait_drained.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_millis(500));
+        }
+    }));
+    *hooks.after_drained.lock().unwrap() = Some(Box::new(move || {
+        let _ = drained.send(());
+    }));
+    let transactions = &writer.staging().table().transactions;
+    transactions.stop_at.store(STOP_BEFORE_COMPLETION, Release);
+    let raced = {
+        let workers = workers.clone();
+        tokio::spawn(async move { try_write(&workers, "raced").await })
+    };
+    let seal = writer.commit_pending().await;
+    raced.await.unwrap().unwrap();
+    seal.unwrap_err();
+    transactions.stop_at.store(0, Release);
+    *hooks.in_stage.lock().unwrap() = None;
+    *hooks.after_drained.lock().unwrap() = None;
+
+    assert_eq!(span_ids(&writer).await, ["before", "raced"]);
+    assert_eq!(committed_files(&location, &sealed), data_files(&location));
+}
+
+/// A commit that fails after its successor began is retried from the statuses it held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_commit_is_retried_by_the_next_seal_and_keeps_its_files() {
+    use spurdb::writer::hudi::transaction::STOP_BEFORE_COMPLETION;
+    use std::sync::atomic::Ordering::Release;
+    let (_dir, location) = location("retry");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let first = writer.open_instant();
+    write(&workers, vec![span("a", 0)]).await;
+    let transactions = &writer.staging().table().transactions;
+    transactions.stop_at.store(STOP_BEFORE_COMPLETION, Release);
+    writer.commit_pending().await.unwrap_err();
+    transactions.stop_at.store(0, Release);
+    assert!(writer.read_all().await.unwrap().is_empty());
+    write(&workers, vec![span("b", 0)]).await;
+
+    // One seal retries the failed instant, then commits the one holding `b`.
+    assert_eq!(span_ids(&writer).await, ["a", "b"]);
+    assert_eq!(committed_files(&location, &first).len(), 1);
+    assert_eq!(timeline(&location, ".commit"), 2);
+    assert_eq!(data_files(&location).len(), 2);
+}
+
+/// A crash inside a commit, after it deleted unacked files or after it stored the completed
+/// instant, leaves exactly the acked rows and no markers or statuses once the writer restarts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_inside_a_commit_leaves_the_acked_rows_and_a_clean_timeline() {
+    use spurdb::writer::hudi::transaction::{STOP_BEFORE_CLEANUP, STOP_BEFORE_COMPLETION};
+    use std::sync::atomic::Ordering::Release;
+    for (tag, step) in [
+        ("crash-completion", STOP_BEFORE_COMPLETION),
+        ("crash-cleanup", STOP_BEFORE_CLEANUP),
+    ] {
+        let (_dir, location) = location(tag);
+        let instant = {
+            let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+            write(&workers, vec![span("a", 0), span("b", 0)]).await;
+            writer.stop_before_record.store(true, Release);
+            try_write(&workers, "unacked").await.unwrap_err();
+            writer.stop_before_record.store(false, Release);
+            writer
+                .staging()
+                .table()
+                .transactions
+                .stop_at
+                .store(step, Release);
+            writer.commit_pending().await.unwrap_err();
+            writer.open_instant()
+        };
+        let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+        let mut ids = strings(&writer.read_all().await.unwrap(), "span_id");
+        ids.sort();
+        assert_eq!(ids, ["a", "b"], "{tag}");
+        assert_eq!(timeline(&location, ".commit"), 2, "{tag}");
+        assert_eq!(data_files(&location).len(), 1, "{tag}");
+        assert_eq!(
+            files_under(&table_dir(&location).join(".hoodie/.temp")),
+            0,
+            "{tag}"
+        );
+        assert_eq!(
+            files_under(&table_dir(&location).join(".hoodie/.spurdb-staged")),
+            0,
+            "{tag}"
+        );
+        assert!(
+            exists(&location, &format!(".hoodie/timeline/{instant}.inflight")),
+            "{tag}"
+        );
+    }
+}
+
+/// Only commit instants are SpurDB's to complete; a rollback or a pending clustering is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn instants_of_other_actions_are_never_completed_as_commits() {
+    let (_dir, location) = location("actions");
+    drop(open(&location, Compression::Zstd(None)).await.unwrap());
+    let timeline = table_dir(&location).join(".hoodie/timeline");
+    let (rollback, clustering) = ("20260101000000000", "20260101000000200");
+    for name in [
+        format!("{rollback}.rollback.requested"),
+        format!("{rollback}.rollback.inflight"),
+        format!("{rollback}_20260101000000100.rollback"),
+        format!("{clustering}.clustering.requested"),
+        format!("{clustering}.clustering.inflight"),
+    ] {
+        std::fs::write(timeline.join(name), b"").unwrap();
+    }
+    let marker = table_dir(&location).join(format!(".hoodie/.temp/{clustering}/{DAY}"));
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join("clustered.parquet.marker.CREATE"), b"").unwrap();
+    std::fs::create_dir_all(table_dir(&location).join(DAY)).unwrap();
+    std::fs::write(
+        table_dir(&location).join(DAY).join("clustered.parquet"),
+        b"x",
+    )
+    .unwrap();
+
+    let (_writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    for instant in [rollback, clustering] {
+        let completed = files_ending(&timeline, ".commit")
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(instant)
+            })
+            .count();
+        assert_eq!(completed, 0, "{instant}");
+    }
+    assert!(exists(&location, &format!("{DAY}/clustered.parquet")));
+    assert!(marker.join("clustered.parquet.marker.CREATE").exists());
+}
+
+/// Once the commit task stops, a flush is refused instead of acked into an instant that will
+/// never commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_commit_task_refuses_flushes() {
+    use std::sync::atomic::Ordering::Release;
+    let (_dir, location) = location("stopped");
+    let (writer, workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    write(&workers, vec![span("a", 0)]).await;
+    writer.staging().hooks().panic_in_seal.store(true, Release);
+    writer.commit_pending().await.unwrap_err();
+    let refused = try_write(&workers, "b").await;
+    assert!(matches!(refused, Err(SinkError::Flush(_))), "{refused:?}");
+    writer.commit_pending().await.unwrap_err();
 }
 
 #[cfg(unix)]
@@ -574,13 +955,13 @@ async fn post(app: &axum::Router, request: Request<Body>) -> StatusCode {
 }
 
 async fn trace_ids(writer: &HudiWriter) -> Vec<String> {
-    let mut ids = strings(&writer.read_all().await.unwrap(), "trace_id");
+    let mut ids = strings(&committed(writer).await, "trace_id");
     ids.sort();
     ids
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_http_200_means_the_spans_are_committed_and_survive_a_restart() {
+async fn an_http_200_is_durable_and_committed_by_the_next_writer_after_a_crash() {
     let (_dir, location) = location("http-ack");
     let mut acked = Vec::new();
     {
@@ -593,8 +974,15 @@ async fn an_http_200_means_the_spans_are_committed_and_survive_a_restart() {
             acked.sort();
             assert_eq!(trace_ids(&writer).await, acked);
         }
+        // Acked, never committed: the writer stops here as a crash would.
+        let (request, ids) = export(3, 5);
+        assert_eq!(post(&app, request).await, StatusCode::OK);
+        acked.extend(ids);
+        acked.sort();
     }
     let (writer, _workers) = open(&location, Compression::Zstd(None)).await.unwrap();
+    let recovered = strings(&writer.read_all().await.unwrap(), "trace_id");
+    assert_eq!(recovered.len(), acked.len());
     assert_eq!(trace_ids(&writer).await, acked);
 }
 

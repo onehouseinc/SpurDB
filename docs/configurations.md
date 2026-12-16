@@ -126,7 +126,11 @@ A write request returns `200` after its data files and recovery markers are dura
 SPURDB_TABLE_FORMAT=hudi spurdb start-server --services writer --storage-path s3://my-bucket/spurdb
 ```
 
-A request returns `200` once the Hudi commit containing its spans completes; flushes that queue during a commit go into the next one. hudi-rs uploads the files inside the commit, so `SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS` does not apply, and on a local path it does not fsync before the commit returns.
+A request returns `200` once each of its files and the file's write status are durable, as with Iceberg. Each worker flush writes one file per day through a hudi-rs write handle into the open instant, so files are as small as Iceberg's. Every `SPURDB_HUDI_COMMIT_INTERVAL_MS` (default `2000`, the Iceberg snapshot interval) the instant completes with the statuses written into it; an idle instant stays open instead of completing empty. At startup the writer completes any instant a previous writer left open from its recorded statuses. Markers are under `.hoodie/.temp/` and statuses under `.hoodie/.spurdb-staged/`, both removed once the instant completes. Uploads are bounded by `SPURDB_MAX_BUFFERED_BYTES`, since a flush holds its bytes until its file is durable. On a local path hudi-rs does not fsync before a write returns.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SPURDB_HUDI_COMMIT_INTERVAL_MS` | `2000` | How often the open instant completes. Must be greater than `0` |
 
 | Table setting | Value |
 |---|---|
@@ -134,11 +138,11 @@ A request returns `200` once the Hudi commit containing its spans completes; flu
 | Record key | `trace_id,span_id`; `_hoodie_record_key` is `trace_id:<id>,span_id:<id>` |
 | Partitioning | Hive-style `date=<YYYY-MM-DD>/`, the UTC day of `start_time` |
 | Ordering field | `written_at` |
-| Metadata table | Disabled |
+| Metadata table | Disabled; the writer refuses a table where it is enabled |
 
-- **One writer per table.** hudi-rs has no multi-writer concurrency control, and a second writer can roll back the first one's in-flight commit. Stop the old writer before starting a new one, for example with a `Recreate` deployment on Kubernetes.
+- **One writer per table.** hudi-rs has no multi-writer concurrency control. A second writer, SpurDB or a Java/Spark writer with eager rollback, treats the open instant as failed and deletes its files, including acked spans not yet committed. Stop the old writer before starting a new one, for example with a `Recreate` deployment on Kubernetes. At startup the writer completes every pending commit instant on the table, including one another writer left, and deletes that instant's marked files that it has no recorded status for.
 - **Empty or existing table only.** The writer refuses a directory that holds other files, such as another format's table.
-- **Append-only.** No cleaning, clustering or compaction, and a span sent twice is stored twice.
+- **Append-only.** No cleaning, clustering, compaction or timeline archival, and a span sent twice is stored twice. With a commit every interval the active timeline grows until archived; run archival and other table services from Spark or Java while the writer is stopped, with `hoodie.metadata.enable=false`. The writer does not update the metadata table, so it refuses to open a table where one is enabled; to recover, disable or delete the metadata table.
 
 ## Writer
 
