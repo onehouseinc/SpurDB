@@ -193,6 +193,15 @@ impl Config {
                 got: string("SPURDB_TRACE_TABLE_COMPRESSION", ""),
             });
         }
+        let trace_id_bloom_filter = on_off("SPURDB_TRACE_ID_BLOOM_FILTER", false)?;
+        #[cfg(feature = "hudi")]
+        if table.format == TableFormat::Hudi && trace_id_bloom_filter {
+            return Err(ConfigError::Invalid {
+                var: "SPURDB_TRACE_ID_BLOOM_FILTER",
+                expected: "off when SPURDB_TABLE_FORMAT=hudi, which writes no bloom filter",
+                got: string("SPURDB_TRACE_ID_BLOOM_FILTER", ""),
+            });
+        }
         Ok(Self {
             server: ServerConfig {
                 addr: string("SPURDB_WRITER_HOST", "0.0.0.0:4318"),
@@ -210,7 +219,7 @@ impl Config {
                 )?,
                 schema_version: schema_version()?,
                 compression,
-                trace_id_bloom_filter: on_off("SPURDB_TRACE_ID_BLOOM_FILTER", false)?,
+                trace_id_bloom_filter,
                 iceberg: iceberg_config(&table)?,
                 table,
                 multipart_threshold_bytes: multipart_threshold()?,
@@ -1750,6 +1759,17 @@ mod tests {
         let err = with("zstd:3").unwrap_err().to_string();
         assert!(err.contains("SPURDB_TRACE_TABLE_COMPRESSION"), "{err}");
         assert!(err.contains("zstd:3"), "{err}");
+
+        let err = with_env(
+            &[
+                ("SPURDB_TABLE_FORMAT", "hudi"),
+                ("SPURDB_TRACE_ID_BLOOM_FILTER", "on"),
+            ],
+            || Config::from_env(&storage()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("SPURDB_TRACE_ID_BLOOM_FILTER"), "{err}");
 
         let err = with_env(&[("SPURDB_TABLE_FORMAT", "hudi")], || {
             read_config_from_env(&storage())

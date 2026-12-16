@@ -386,6 +386,7 @@ mod tests {
             batches: &[batch(span_id)],
             compression: parquet::basic::Compression::UNCOMPRESSED,
             schema_version: V1,
+            trace_id_bloom_filter: false,
         });
         match file.unwrap() {
             EncodedFile::Hudi(file) => file.batches,
