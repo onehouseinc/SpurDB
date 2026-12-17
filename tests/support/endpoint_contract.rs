@@ -146,7 +146,7 @@ fn app_with_body_limit(dir: &std::path::Path, body_limit: Option<usize>) -> axum
     let writer = parquet_writer(
         dir,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: Duration::from_millis(20),
             max_bytes: 5 * 1024 * 1024,
             max_buffered_bytes: None,
@@ -900,7 +900,7 @@ fn app_with_limit(dir: &std::path::Path, per_second: f64, burst: f64) -> axum::R
     let writer = parquet_writer(
         dir,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: Duration::from_millis(20),
             max_bytes: 5 * 1024 * 1024,
             max_buffered_bytes: None,

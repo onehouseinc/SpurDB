@@ -83,7 +83,7 @@ async fn sink(tag: &str) -> TestIcebergWriter {
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -355,7 +355,7 @@ async fn a_drifted_table_is_refused() {
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -477,7 +477,7 @@ async fn maintenance_metrics_reach_the_scrape() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -639,7 +639,7 @@ async fn the_iceberg_writer_compresses() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -704,7 +704,7 @@ async fn two_day_table(
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -805,7 +805,7 @@ async fn flushed(
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1179,7 +1179,7 @@ async fn markers_name_their_files_and_survive_until_deleted() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1248,7 +1248,7 @@ async fn recovery_adopts_orphans_and_skips_already_committed_files() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1361,7 +1361,7 @@ async fn a_table_without_the_version_is_refused() {
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1424,7 +1424,7 @@ async fn a_previous_table_version_is_refused() {
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1434,7 +1434,7 @@ async fn a_previous_table_version_is_refused() {
     };
     assert!(
         err.contains("spurdb.table-version=2")
-            && err.contains("this build needs 3")
+            && err.contains("expected .spurdb/spurdb.properties")
             && err.contains("new table name"),
         "{err}"
     );
@@ -1450,25 +1450,31 @@ async fn a_new_table_carries_the_version() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
     .expect("sink");
     let table = sink.reload().await.expect("reload");
-    assert_eq!(
-        table
-            .metadata()
-            .properties()
-            .get("spurdb.table-version")
-            .map(String::as_str),
-        Some("3")
-    );
+    let location = table.metadata().location();
+    let path = format!("{location}/.spurdb/spurdb.properties");
+    let bytes = table
+        .file_io()
+        .new_input(&path)
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"spurdb.table-version=V1\n");
+    assert!(!table
+        .metadata()
+        .properties()
+        .contains_key("spurdb.table-version"));
     TestIcebergWriter::new(
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1514,7 +1520,7 @@ async fn recovery_adopts_an_orphan_into_its_day_partition() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1593,7 +1599,7 @@ async fn uncommitted_files(
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -1907,7 +1913,7 @@ async fn a_file_landed_during_the_scan_is_not_re_appended() {
         Arc::clone(&real),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -2201,7 +2207,7 @@ async fn the_reconcile_scan_reads_only_manifests_added_since_the_base() {
 async fn the_sql_catalog_shares_commits_across_instances() {
     let dir = tempdir("sqlcat");
     let cfg = spurdb::common::config::IcebergConfig {
-        schema_version: spurdb::common::schema::SchemaVersion::V1,
+        table_version: spurdb::common::schema::TableVersion::V1,
         namespace: NS.into(),
         table: TABLE.into(),
         catalog: spurdb::common::config::CatalogKind::Sql,
@@ -2280,7 +2286,7 @@ async fn published_files_clear_their_recovery_markers() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         NO_WAIT,
     )
     .await
@@ -2408,14 +2414,10 @@ async fn new_tables_identify_the_v1_trace_schema() {
     sink.append(&records(&["s1"])).unwrap();
     flush_and_publish(&mut sink).await.unwrap();
     let table = sink.reload().await.unwrap();
-    assert_eq!(
-        table
-            .metadata()
-            .properties()
-            .get(spurdb::common::schema::VERSION_METADATA_KEY)
-            .map(String::as_str),
-        Some("V1")
-    );
+    assert!(!table
+        .metadata()
+        .properties()
+        .contains_key("spurdb.schema-version"));
     let files = live_data_files(&table).await;
     let path = files[0].file_path().strip_prefix("file://").unwrap();
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
@@ -2434,16 +2436,13 @@ async fn new_tables_identify_the_v1_trace_schema() {
             .map(|(name, _)| *name)
             .collect::<Vec<_>>()
     );
-    assert!(reader
+    assert!(!reader
         .metadata()
         .file_metadata()
         .key_value_metadata()
-        .unwrap()
-        .iter()
-        .any(
-            |entry| entry.key == spurdb::common::schema::VERSION_METADATA_KEY
-                && entry.value.as_deref() == Some("V1")
-        ));
+        .is_some_and(|entries| entries
+            .iter()
+            .any(|entry| entry.key == "spurdb.schema-version")));
     let fields = table.metadata().current_schema().as_struct().fields();
     assert_eq!(fields.len(), 43);
     assert!(fields.iter().all(|field| !field.required));
@@ -2623,7 +2622,7 @@ async fn worker_publication_bounds_hung_catalog_operations_and_retains_files() {
             hangs.clone(),
             NS,
             TABLE,
-            spurdb::common::schema::SchemaVersion::V1,
+            spurdb::common::schema::TableVersion::V1,
             NO_WAIT,
         )
         .await
@@ -2667,7 +2666,7 @@ async fn worker_publication_coalesces_durable_handoffs() {
         catalog.clone(),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::from_millis(250),
     )
     .await
@@ -2691,7 +2690,7 @@ fn commit_config() -> spurdb::common::config::IcebergConfig {
     spurdb::common::config::IcebergConfig {
         namespace: NS.into(),
         table: TABLE.into(),
-        schema_version: spurdb::common::schema::SchemaVersion::V1,
+        table_version: spurdb::common::schema::TableVersion::V1,
         catalog: spurdb::common::config::CatalogKind::Memory,
         catalog_uri: None,
         warehouse: String::new(),

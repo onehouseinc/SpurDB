@@ -66,7 +66,7 @@ impl IcebergCommitter {
                         None => crate::common::catalog::catalog_from_config(&cfg).await?,
                     };
                     crate::common::catalog::ensure_namespace(catalog.as_ref(), &cfg.namespace).await?;
-                    let (ident, table) = crate::writer::iceberg::table::open_table(catalog.as_ref(), &cfg.namespace, &cfg.table, cfg.schema_version, cfg.table_location()).await?;
+                    let (ident, table) = crate::writer::iceberg::table::open_table(catalog.as_ref(), &cfg.namespace, &cfg.table, cfg.table_version, cfg.table_location()).await?;
                     Ok::<_, SinkError>(CommitContext {
                         catalog, ident, table: Arc::new(std::sync::Mutex::new(table)),
                         tier: Arc::new(CommitTier {
@@ -605,7 +605,7 @@ mod tests {
             catalog.as_ref(),
             "test",
             "traces",
-            crate::common::schema::SchemaVersion::V1,
+            crate::common::schema::TableVersion::V1,
             None,
         )
         .await

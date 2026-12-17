@@ -9,7 +9,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 use parquet::basic::Compression;
 use spurdb::common::config::{CatalogKind, IcebergConfig};
-use spurdb::common::schema::SchemaVersion;
+use spurdb::common::schema::TableVersion;
 use spurdb::writer::arrow_batch::TableBatch;
 use spurdb::writer::iceberg::IcebergWriter;
 use spurdb::writer::local_storage::LocalStorage;
@@ -24,19 +24,19 @@ pub struct FileFixture {
     writer: Arc<dyn TableWriter>,
     batches: Vec<RecordBatch>,
     compression: Compression,
-    schema_version: SchemaVersion,
+    table_version: TableVersion,
     trace_id_bloom_filter: bool,
     id: String,
     sequence: u64,
 }
 
 impl FileFixture {
-    fn new(writer: Arc<dyn TableWriter>, schema_version: SchemaVersion) -> Self {
+    fn new(writer: Arc<dyn TableWriter>, table_version: TableVersion) -> Self {
         Self {
             writer,
             batches: vec![],
             compression: Compression::ZSTD(Default::default()),
-            schema_version,
+            table_version,
             trace_id_bloom_filter: false,
             id: spurdb::writer::sink::writer_id(),
             sequence: 0,
@@ -63,7 +63,7 @@ impl FileFixture {
                 day,
                 batches: &batches,
                 compression: self.compression,
-                schema_version: self.schema_version,
+                table_version: self.table_version,
                 trace_id_bloom_filter: self.trace_id_bloom_filter,
             })?);
         }
@@ -79,11 +79,11 @@ impl TestParquetWriter {
     pub fn with_storage(storage: Arc<dyn StorageWriter>) -> Self {
         Self(FileFixture::new(
             Arc::new(ParquetWriter::new(storage)),
-            SchemaVersion::V1,
+            TableVersion::V1,
         ))
     }
-    pub fn schema_version(mut self, version: SchemaVersion) -> Self {
-        self.0.schema_version = version;
+    pub fn table_version(mut self, version: TableVersion) -> Self {
+        self.0.table_version = version;
         self
     }
     pub fn compression(mut self, compression: Compression) -> Self {
@@ -139,13 +139,13 @@ impl TestIcebergWriter {
         catalog: Arc<dyn Catalog>,
         namespace: &str,
         table: &str,
-        schema_version: SchemaVersion,
+        table_version: TableVersion,
         commit_interval: Duration,
     ) -> Result<Self, SinkError> {
         let cfg = IcebergConfig {
             namespace: namespace.into(),
             table: table.into(),
-            schema_version,
+            table_version,
             catalog: CatalogKind::Memory,
             catalog_uri: None,
             warehouse: String::new(),
@@ -159,14 +159,14 @@ impl TestIcebergWriter {
         };
         let writer = Arc::new(IcebergWriter::with_catalog(&cfg, catalog).await?);
         Ok(Self {
-            files: FileFixture::new(writer.clone(), schema_version),
+            files: FileFixture::new(writer.clone(), table_version),
             writer,
         })
     }
     pub async fn from_config(cfg: &IcebergConfig) -> Result<Self, SinkError> {
         let writer = Arc::new(IcebergWriter::from_config(cfg).await?);
         Ok(Self {
-            files: FileFixture::new(writer.clone(), cfg.schema_version),
+            files: FileFixture::new(writer.clone(), cfg.table_version),
             writer,
         })
     }
@@ -270,7 +270,7 @@ pub async fn write_uncommitted_files(
                 day,
                 batches: &batches,
                 compression,
-                schema_version: SchemaVersion::V1,
+                table_version: TableVersion::V1,
                 trace_id_bloom_filter: false,
             },
         )?;

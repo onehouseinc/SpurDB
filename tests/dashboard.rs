@@ -62,7 +62,7 @@ async fn table_of_flushes(tag: &str, flushes: &[&[Span]]) -> (TestIcebergWriter,
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         Duration::ZERO,
     )
     .await

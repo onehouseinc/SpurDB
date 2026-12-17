@@ -4,7 +4,8 @@
 //! Trace-table creation, schema validation and partition metadata.
 
 use crate::common::error::SinkError;
-use crate::common::schema::{check_schema_version, Kind};
+use crate::common::schema::Kind;
+use crate::common::table_properties;
 use arrow::record_batch::RecordBatch;
 use iceberg::spec::{
     NestedField, PartitionSpec, PrimitiveType, Schema, Transform, Type, UnboundPartitionSpec,
@@ -17,7 +18,7 @@ pub(crate) async fn open_table(
     catalog: &dyn Catalog,
     namespace: &str,
     table: &str,
-    schema_version: crate::common::schema::SchemaVersion,
+    table_version: crate::common::schema::TableVersion,
     // For a new table; `None` leaves the location to the catalog.
     location: Option<String>,
 ) -> Result<(TableIdent, Table), SinkError> {
@@ -26,7 +27,7 @@ pub(crate) async fn open_table(
         table.to_string(),
     );
 
-    let table = if catalog
+    let (table, stored) = if catalog
         .table_exists(&ident)
         .await
         .map_err(|e| SinkError::Storage(format!("table_exists {ident:?}: {e}")))?
@@ -36,41 +37,44 @@ pub(crate) async fn open_table(
             .await
             .map_err(|e| SinkError::Storage(format!("load_table {ident:?}: {e}")))?;
         // Drift is fatal, not auto-evolved.
-        validate_writer_table(&existing, schema_version)?;
         crate::common::catalog::check_table_location(&existing, location.as_deref())?;
-        existing
+        let stored = table_properties::check_iceberg(&existing, true).await?;
+        validate_writer_table(&existing, table_version)?;
+        (existing, stored)
     } else {
-        let schema = iceberg_schema_for(schema_version)?;
+        let schema = iceberg_schema_for(table_version)?;
         let spec = partition_spec(&schema)?;
         let creation = TableCreation::builder()
             .name(table.to_string())
             .location_opt(location)
             .schema(schema)
             .partition_spec(spec)
-            .properties([
-                (TABLE_VERSION_PROP.to_string(), TABLE_VERSION.to_string()),
-                (
-                    crate::common::schema::VERSION_METADATA_KEY.to_string(),
-                    schema_version.as_str().to_string(),
-                ),
-            ])
             .build();
-        catalog
+        let created = catalog
             .create_table(ident.namespace(), creation)
             .await
-            .map_err(|e| SinkError::Storage(format!("create_table {ident:?}: {e}")))?
+            .map_err(|e| SinkError::Storage(format!("create_table {ident:?}: {e}")))?;
+        let stored = table_properties::iceberg_version(&created).await?;
+        (created, stored)
     };
 
+    match stored {
+        None => table_properties::init_iceberg(&table, table_version).await?,
+        Some(v) if v != table_version => {
+            return Err(SinkError::Storage("Iceberg table version mismatch".into()))
+        }
+        Some(_) => {}
+    }
     Ok((ident, table))
 }
 
 /// Matches the table schema: time columns are UTC `timestamptz` values.
 pub(crate) fn table_arrow_schema(
-    schema_version: crate::common::schema::SchemaVersion,
+    table_version: crate::common::schema::TableVersion,
 ) -> Result<arrow::datatypes::SchemaRef, SinkError> {
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 
-    let fields: Vec<Field> = schema_version
+    let fields: Vec<Field> = table_version
         .columns()
         .iter()
         .map(|(name, kind)| {
@@ -129,13 +133,13 @@ pub fn iceberg_schema_pub() -> Result<Schema, SinkError> {
 
 #[cfg(any(test, feature = "test-util"))]
 fn iceberg_schema() -> Result<Schema, SinkError> {
-    iceberg_schema_for(crate::common::schema::SchemaVersion::V1)
+    iceberg_schema_for(crate::common::schema::TableVersion::V1)
 }
 
 fn iceberg_schema_for(
-    schema_version: crate::common::schema::SchemaVersion,
+    table_version: crate::common::schema::TableVersion,
 ) -> Result<Schema, SinkError> {
-    let fields = schema_version
+    let fields = table_version
         .columns()
         .iter()
         .enumerate()
@@ -197,28 +201,9 @@ pub(crate) fn day_partition(day: chrono::NaiveDate) -> iceberg::spec::Struct {
     iceberg::spec::Struct::from_iter([Some(iceberg::spec::Literal::date(days))])
 }
 
-pub const TABLE_VERSION_PROP: &str = "spurdb.table-version";
-/// Physical table compatibility marker, independent of the trace schema version.
-/// V3 stores time columns as `timestamptz` rather than naive `timestamp`.
-pub const TABLE_VERSION: &str = "3";
-
-/// Refuses a table this build did not create.
-pub(crate) fn check_table_version(table: &Table) -> Result<(), SinkError> {
-    check_schema_version(table, crate::common::schema::SchemaVersion::V1)?;
-    let found = table.metadata().properties().get(TABLE_VERSION_PROP);
-    if found.map(String::as_str) == Some(TABLE_VERSION) {
-        return Ok(());
-    }
-    Err(SinkError::Storage(format!(
-        "table {} has {TABLE_VERSION_PROP}={}, this build needs {TABLE_VERSION}; use a new table name",
-        table.identifier(),
-        found.map_or("<unset>", String::as_str)
-    )))
-}
-
 fn check_schema_matches(
     current: &Schema,
-    schema_version: crate::common::schema::SchemaVersion,
+    table_version: crate::common::schema::TableVersion,
 ) -> Result<(), SinkError> {
     let have: std::collections::BTreeSet<&str> = current
         .as_struct()
@@ -227,14 +212,14 @@ fn check_schema_matches(
         .map(|f| f.name.as_str())
         .collect();
     let want: std::collections::BTreeSet<&str> =
-        schema_version.columns().iter().map(|(n, _)| *n).collect();
+        table_version.columns().iter().map(|(n, _)| *n).collect();
 
     if have == want {
-        let expected = iceberg_schema_for(schema_version)?;
+        let expected = iceberg_schema_for(table_version)?;
         if current.as_struct().fields().len() != expected.as_struct().fields().len() {
             return Err(SinkError::Storage(format!(
                 "{} iceberg schema has an invalid column count",
-                schema_version.as_str()
+                table_version.as_str()
             )));
         }
         for (index, (actual, expected)) in current
@@ -250,7 +235,7 @@ fn check_schema_matches(
             {
                 return Err(SinkError::Storage(format!(
                     "{} iceberg schema column {index}: expected {expected:?}, got {actual:?}",
-                    schema_version.as_str()
+                    table_version.as_str()
                 )));
             }
         }
@@ -293,9 +278,8 @@ fn iceberg_type_matches(actual: &Type, expected: &Type) -> bool {
 
 pub(crate) fn validate_writer_table(
     table: &Table,
-    version: crate::common::schema::SchemaVersion,
+    version: crate::common::schema::TableVersion,
 ) -> Result<(), SinkError> {
-    check_table_version(table)?;
     check_schema_matches(table.metadata().current_schema(), version)?;
     let schema = table.metadata().current_schema();
     let start_time_id = schema
@@ -342,7 +326,7 @@ mod tests {
     }
 
     async fn open(catalog: &dyn Catalog, location: &str) -> Result<Table, SinkError> {
-        let v1 = crate::common::schema::SchemaVersion::V1;
+        let v1 = crate::common::schema::TableVersion::V1;
         open_table(catalog, "db", "t", v1, Some(location.to_string()))
             .await
             .map(|(_, table)| table)
@@ -430,7 +414,7 @@ mod tests {
             .build()
             .expect("builds");
 
-        let err = check_schema_matches(&short, crate::common::schema::SchemaVersion::V1)
+        let err = check_schema_matches(&short, crate::common::schema::TableVersion::V1)
             .expect_err("a 1-column table must be refused");
         let msg = err.to_string();
         assert!(
@@ -486,7 +470,7 @@ mod tests {
                 .with_fields(fields)
                 .build()
                 .unwrap();
-            let error = check_schema_matches(&invalid, crate::common::schema::SchemaVersion::V1)
+            let error = check_schema_matches(&invalid, crate::common::schema::TableVersion::V1)
                 .expect_err(case);
             assert!(
                 error.to_string().contains("V1 iceberg schema"),
@@ -498,7 +482,7 @@ mod tests {
     #[test]
     fn the_generated_schema_passes_its_own_check() {
         let schema = iceberg_schema().expect("schema builds");
-        check_schema_matches(&schema, crate::common::schema::SchemaVersion::V1)
+        check_schema_matches(&schema, crate::common::schema::TableVersion::V1)
             .expect("a table we created must be accepted");
     }
 }

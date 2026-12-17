@@ -128,7 +128,7 @@ async fn real_corpus_soak_loses_nothing() {
         dir.to_str().unwrap(),
         None,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: Duration::from_millis(50),
             max_bytes: 4 * 1024 * 1024,
             max_buffered_bytes: None,

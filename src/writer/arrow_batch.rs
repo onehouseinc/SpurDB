@@ -341,8 +341,8 @@ pub struct ColumnWriter {
 }
 
 impl ColumnWriter {
-    pub fn new(schema_version: crate::common::schema::SchemaVersion) -> Self {
-        let names = schema_version.columns();
+    pub fn new(table_version: crate::common::schema::TableVersion) -> Self {
+        let names = table_version.columns();
         Self {
             names,
             builders: names

@@ -44,7 +44,7 @@ async fn table_named(tag: &str, rows: &[(&str, &str)]) -> (TestIcebergWriter, Ar
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await
@@ -377,7 +377,7 @@ fn span(span_id: &str) -> Span {
 fn flush_parquet(dir: &std::path::Path, rows: &[&str]) {
     use spurdb::writer::arrow_batch::ColumnWriter;
     use support::TestParquetWriter;
-    let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+    let mut w = ColumnWriter::new(spurdb::common::schema::TableVersion::V1);
     for (i, span_id) in rows.iter().enumerate() {
         let c = convert(&span(span_id), 1_000 + i as i64);
         for (k, v) in c.record.columns.iter() {
@@ -411,7 +411,7 @@ async fn parquet_engine(dir: &std::path::Path) -> DuckDbEngine {
 fn flush_versions(dir: &std::path::Path, versions: &[(&str, i64, &str)]) {
     use spurdb::writer::arrow_batch::ColumnWriter;
     use support::TestParquetWriter;
-    let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+    let mut w = ColumnWriter::new(spurdb::common::schema::TableVersion::V1);
     for (span_id, ts, name) in versions {
         let mut sp = span(span_id);
         sp.name = (*name).into();
@@ -489,7 +489,7 @@ async fn parquet_scans_every_date_directory_and_hides_the_partition_column() {
         sp.start_time_unix_nano = start_ns;
         sp.end_time_unix_nano = start_ns + 1_000_000;
         let c = convert(&sp, ts);
-        let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+        let mut w = ColumnWriter::new(spurdb::common::schema::TableVersion::V1);
         for (k, v) in c.record.columns.iter() {
             w.set(k, v);
         }
@@ -535,14 +535,11 @@ async fn trace_id_bloom_filter_skips_non_matching_row_groups() {
     let trace_id: ArrayRef = Arc::new(StringArray::from(vec!["t1", "t2", "t3", "t4"]));
     let span_id: ArrayRef = Arc::new(StringArray::from(vec!["s1", "s2", "s3", "s4"]));
     let batch = RecordBatch::try_from_iter([("trace_id", trace_id), ("span_id", span_id)]).unwrap();
-    let properties = spurdb::writer::parquet::trace_writer_properties(
-        Compression::UNCOMPRESSED,
-        spurdb::common::schema::SchemaVersion::V1,
-        true,
-    )
-    .into_builder()
-    .set_max_row_group_row_count(Some(2))
-    .build();
+    let properties =
+        spurdb::writer::parquet::trace_writer_properties(Compression::UNCOMPRESSED, true)
+            .into_builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
     let bytes = spurdb::writer::parquet::encode_with(&[batch], properties).unwrap();
     let file = dir.join("traces").join("bloom.parquet");
     std::fs::write(&file, bytes).expect("write parquet");
@@ -1058,7 +1055,7 @@ async fn now_interval_prunes_files_that_cannot_match() {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await
@@ -2101,7 +2098,7 @@ async fn derived_iceberg(tag: &str) -> DuckDbEngine {
         Arc::clone(&catalog),
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await
@@ -2122,7 +2119,7 @@ async fn derived_iceberg(tag: &str) -> DuckDbEngine {
 fn flush_details(dir: &std::path::Path, cases: &[DerivedCase]) {
     use spurdb::writer::arrow_batch::ColumnWriter;
     use support::TestParquetWriter;
-    let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+    let mut w = ColumnWriter::new(spurdb::common::schema::TableVersion::V1);
     for (i, (id, u, c)) in cases.iter().enumerate() {
         let conv = convert(&detail_span(id, *u, *c), 1_000 + i as i64);
         for (k, v) in conv.record.columns.iter() {
@@ -2287,7 +2284,7 @@ async fn derived_columns_do_not_break_explain_or_tenancy() {
 fn flush_usage_versions(dir: &std::path::Path, versions: &[(&str, i64, &str)]) {
     use spurdb::writer::arrow_batch::ColumnWriter;
     use support::TestParquetWriter;
-    let mut w = ColumnWriter::new(spurdb::common::schema::SchemaVersion::V1);
+    let mut w = ColumnWriter::new(spurdb::common::schema::TableVersion::V1);
     for (id, ts, usage) in versions {
         let c = convert(&detail_span(id, Some(usage), None), *ts);
         for (k, v) in c.record.columns.iter() {
@@ -2379,7 +2376,7 @@ async fn parquet_rejects_unsupported_schema_metadata_and_accepts_legacy_v1() {
     assert_eq!(rows(&engine, "SELECT * FROM traces").await, 1);
     let properties = WriterProperties::builder()
         .set_key_value_metadata(Some(vec![KeyValue::new(
-            spurdb::common::schema::VERSION_METADATA_KEY.into(),
+            spurdb::common::schema::LEGACY_SCHEMA_KEY.into(),
             Some("V2".into()),
         )]))
         .build();
@@ -2434,7 +2431,7 @@ async fn an_existing_naive_timestamp_table_is_still_readable() {
                 .properties(HashMap::from([
                     ("spurdb.table-version".to_string(), "2".to_string()),
                     (
-                        spurdb::common::schema::VERSION_METADATA_KEY.to_string(),
+                        spurdb::common::schema::LEGACY_SCHEMA_KEY.to_string(),
                         "V1".to_string(),
                     ),
                 ]))
@@ -2458,7 +2455,7 @@ async fn an_existing_naive_timestamp_table_is_still_readable() {
         catalog,
         NS,
         TABLE,
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await
@@ -2466,13 +2463,15 @@ async fn an_existing_naive_timestamp_table_is_still_readable() {
     .expect("an older table must be refused for writing");
     assert!(
         err.to_string().contains("spurdb.table-version=2")
-            && err.to_string().contains("this build needs 3"),
+            && err
+                .to_string()
+                .contains("expected .spurdb/spurdb.properties"),
         "{err}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn iceberg_writer_and_query_agree_on_schema_versions() {
+async fn iceberg_writer_and_query_agree_on_table_versions() {
     for version in [None, Some("V1"), Some("V2")] {
         let dir = tempdir(&format!("iceberg-schema-{}", version.unwrap_or("legacy")));
         let catalog = memory_catalog(&format!("file://{}", dir.display()))
@@ -2483,7 +2482,7 @@ async fn iceberg_writer_and_query_agree_on_schema_versions() {
         let mut properties = HashMap::from([("spurdb.table-version".to_string(), "3".to_string())]);
         if let Some(version) = version {
             properties.insert(
-                spurdb::common::schema::VERSION_METADATA_KEY.into(),
+                spurdb::common::schema::LEGACY_SCHEMA_KEY.into(),
                 version.into(),
             );
         }
@@ -2505,7 +2504,7 @@ async fn iceberg_writer_and_query_agree_on_schema_versions() {
             Arc::clone(&catalog),
             NS,
             TABLE,
-            spurdb::common::schema::SchemaVersion::V1,
+            spurdb::common::schema::TableVersion::V1,
             std::time::Duration::ZERO,
         )
         .await;
@@ -2530,4 +2529,79 @@ async fn iceberg_writer_and_query_agree_on_schema_versions() {
             assert_eq!(rows(&reader.unwrap(), "SELECT * FROM traces").await, 0);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_properties_block_readers_writers_and_recovery() {
+    let (sink, catalog) = table("bad-properties", &["s1"]).await;
+    let table = sink.reload().await.unwrap();
+    let path = format!("{}/.spurdb/spurdb.properties", table.metadata().location());
+    let incompatible = b"spurdb.table-version=V2\n";
+    table
+        .file_io()
+        .new_output(&path)
+        .unwrap()
+        .write(incompatible.as_slice().into())
+        .await
+        .unwrap();
+
+    let reader = DuckDbEngine::iceberg(Arc::clone(&catalog), ident())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        reader.to_string().contains("spurdb.table-version=V2"),
+        "{reader}"
+    );
+    let writer = TestIcebergWriter::new(
+        Arc::clone(&catalog),
+        NS,
+        TABLE,
+        spurdb::common::schema::TableVersion::V1,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        writer.to_string().contains("spurdb.table-version=V2"),
+        "{writer}"
+    );
+    let error = spurdb::writer::iceberg::markers::recover_once(
+        catalog.as_ref(),
+        &ident(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("spurdb.table-version=V2"),
+        "{error}"
+    );
+    assert_eq!(
+        table
+            .file_io()
+            .new_input(&path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap()
+            .as_ref(),
+        incompatible
+    );
+
+    let dir = parquet_dir("bad-properties-parquet", &["s1"]);
+    let table = dir.join("traces");
+    std::fs::create_dir_all(table.join(".spurdb")).unwrap();
+    std::fs::write(table.join(".spurdb/spurdb.properties"), incompatible).unwrap();
+    let reader = DuckDbEngine::new(Source::Parquet {
+        location: table.display().to_string(),
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        reader.to_string().contains("spurdb.table-version=V2"),
+        "{reader}"
+    );
 }

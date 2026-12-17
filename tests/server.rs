@@ -170,10 +170,19 @@ async fn all_in_one_and_split_services_serve_and_drain() {
         )));
     std::fs::create_dir_all(&dir.0).unwrap();
     let addr = addresses();
+    let properties = |root: &str| {
+        dir.0
+            .join(root)
+            .join("default_db/traces/traces_table/.spurdb/spurdb.properties")
+    };
     let mut all = start(&dir, "all", &[], &addr);
     healthy(&mut all, &addr[0]).await;
     healthy(&mut all, &addr[2]).await;
     healthy(&mut all, &addr[4]).await;
+    assert_eq!(
+        std::fs::read_to_string(properties("data")).unwrap(),
+        "spurdb.table-version=V1\n"
+    );
     // The OTLP/gRPC listener is bound before HTTP starts serving.
     tokio::net::TcpStream::connect(&addr[5]).await.unwrap();
     write(&addr[0]).await;
@@ -215,6 +224,10 @@ async fn all_in_one_and_split_services_serve_and_drain() {
     let mut iceberg = start(&dir, "iceberg", &[], &addr);
     healthy(&mut iceberg, &addr[0]).await;
     healthy(&mut iceberg, &addr[2]).await;
+    assert_eq!(
+        std::fs::read_to_string(properties("iceberg")).unwrap(),
+        "spurdb.table-version=V1\n"
+    );
     // A default Iceberg warehouse must start before the first trace exists.
     write(&addr[0]).await;
     tokio::time::sleep(Duration::from_secs(1)).await;

@@ -52,7 +52,7 @@ async fn check(metrics: metrics_exporter_prometheus::PrometheusHandle) {
         dir.to_str().unwrap(),
         None,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: Duration::from_secs(600),
             max_bytes: 5 * 1024 * 1024,
             max_buffered_bytes: None,

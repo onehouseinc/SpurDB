@@ -90,8 +90,8 @@ impl IcebergWriter {
     pub fn encode_file(table: Table, input: EncodeInput<'_>) -> Result<IcebergFile, SinkError> {
         crate::writer::parquet::check_encode_fault()
             .map_err(|error| SinkError::Encode(error.to_string()))?;
-        crate::writer::iceberg::table::validate_writer_table(&table, input.schema_version)?;
-        crate::common::schema::validate_batches(input.batches, input.schema_version)
+        crate::writer::iceberg::table::validate_writer_table(&table, input.table_version)?;
+        crate::common::schema::validate_batches(input.batches, input.table_version)
             .map_err(|error| SinkError::Encode(error.to_string()))?;
         let schema = table.metadata().current_schema().clone();
         let spec = table.metadata().default_partition_spec().clone();
@@ -109,7 +109,6 @@ impl IcebergWriter {
             let builder = ParquetWriterBuilder::new_with_match_mode(
                 crate::writer::parquet::trace_writer_properties(
                     input.compression,
-                    input.schema_version,
                     input.trace_id_bloom_filter,
                 ),
                 schema,
@@ -117,7 +116,7 @@ impl IcebergWriter {
             );
             let mut writer = builder.build(output).await?;
             let arrow_schema =
-                crate::writer::iceberg::table::table_arrow_schema(input.schema_version).map_err(
+                crate::writer::iceberg::table::table_arrow_schema(input.table_version).map_err(
                     |error| iceberg::Error::new(iceberg::ErrorKind::DataInvalid, error.to_string()),
                 )?;
             for batch in input.batches {

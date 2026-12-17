@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::common::error::SinkError;
-use crate::common::schema::SchemaVersion;
+use crate::common::schema::TableVersion;
 use arrow::record_batch::RecordBatch;
 use chrono::NaiveDate;
 use parquet::basic::Compression;
@@ -12,7 +12,7 @@ pub struct EncodeInput<'a> {
     pub day: NaiveDate,
     pub batches: &'a [RecordBatch],
     pub compression: Compression,
-    pub schema_version: SchemaVersion,
+    pub table_version: TableVersion,
     pub trace_id_bloom_filter: bool,
 }
 

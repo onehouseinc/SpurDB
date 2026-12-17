@@ -21,15 +21,15 @@ pub enum Kind {
     JsonMap,
 }
 
-pub const VERSION_METADATA_KEY: &str = "spurdb.schema-version";
+pub const LEGACY_SCHEMA_KEY: &str = "spurdb.schema-version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SchemaVersion {
+pub enum TableVersion {
     #[default]
     V1,
 }
 
-impl SchemaVersion {
+impl TableVersion {
     pub fn columns(self) -> &'static [(&'static str, Kind)] {
         match self {
             Self::V1 => V1_COLUMNS,
@@ -42,12 +42,12 @@ impl SchemaVersion {
     }
 }
 
-impl std::str::FromStr for SchemaVersion {
+impl std::str::FromStr for TableVersion {
     type Err = &'static str;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "V1" => Ok(Self::V1),
-            _ => Err("V1 is the only supported trace schema version"),
+            _ => Err("V1 is the only supported trace table version"),
         }
     }
 }
@@ -102,7 +102,7 @@ pub fn v1() -> &'static [(&'static str, Kind)] {
     V1_COLUMNS
 }
 
-pub fn arrow_schema(version: SchemaVersion) -> arrow::datatypes::SchemaRef {
+pub fn arrow_schema(version: TableVersion) -> arrow::datatypes::SchemaRef {
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use std::sync::Arc;
     let fields: Vec<Field> = version
@@ -149,7 +149,7 @@ pub fn metadata_type() -> arrow::datatypes::DataType {
 
 pub fn validate_arrow_schema(
     actual: &arrow::datatypes::Schema,
-    version: SchemaVersion,
+    version: TableVersion,
 ) -> Result<(), arrow::error::ArrowError> {
     let expected = arrow_schema(version);
     if actual.fields().len() != expected.fields().len() {
@@ -176,7 +176,7 @@ pub fn validate_arrow_schema(
 
 pub fn validate_batches(
     batches: &[arrow::record_batch::RecordBatch],
-    version: SchemaVersion,
+    version: TableVersion,
 ) -> Result<(), arrow::error::ArrowError> {
     for batch in batches {
         validate_arrow_schema(batch.schema().as_ref(), version)?;
@@ -246,25 +246,6 @@ pub mod col {
     pub const SCOPE_ATTRIBUTES: usize = 40;
     pub const EVENTS: usize = 41;
     pub const PROVIDER_NAME: usize = 42;
-}
-
-pub(crate) fn check_schema_version(
-    table: &iceberg::table::Table,
-    schema_version: crate::common::schema::SchemaVersion,
-) -> Result<(), crate::common::error::SinkError> {
-    if let Some(found) = table
-        .metadata()
-        .properties()
-        .get(crate::common::schema::VERSION_METADATA_KEY)
-    {
-        if found != schema_version.as_str() {
-            return Err(crate::common::error::SinkError::Storage(format!(
-                "unsupported trace schema version {found}; expected {}",
-                schema_version.as_str()
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

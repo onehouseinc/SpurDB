@@ -5,7 +5,7 @@ use futures::TryStreamExt;
 use iceberg::io::Storage;
 use spurdb::common::config::{CatalogKind, IcebergConfig};
 use spurdb::common::error::SinkError;
-use spurdb::common::schema::SchemaVersion;
+use spurdb::common::schema::TableVersion;
 use spurdb::writer::iceberg::IcebergWriter;
 use spurdb::writer::local_storage::LocalStorage;
 use spurdb::writer::otlp::{AnyValue, Attrs, Span};
@@ -28,7 +28,7 @@ fn config(tag: &str) -> IcebergConfig {
     ));
     std::fs::create_dir_all(&root).unwrap();
     IcebergConfig {
-        schema_version: SchemaVersion::V1,
+        table_version: TableVersion::V1,
         namespace: "test".into(),
         table: "traces".into(),
         catalog: CatalogKind::Memory,
@@ -556,6 +556,15 @@ async fn cloud_paths_use_the_catalog_file_io_for_s3_and_gcs_without_local_stagin
         let workers = Workers::with_table_writer(writer.clone(), worker_config()).unwrap();
         write(&workers, scheme).await.unwrap();
         let table = published(&writer, 1).await;
+        let path = format!("{}/.spurdb/spurdb.properties", table.metadata().location());
+        let properties = table
+            .file_io()
+            .new_input(path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(properties.as_ref(), b"spurdb.table-version=V1\n");
         let tasks: Vec<_> = table
             .scan()
             .build()

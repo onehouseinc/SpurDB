@@ -3,7 +3,7 @@
 
 //! Workers own conversion, deadlines and encoding; Tokio owns uploads.
 
-use crate::common::schema::SchemaVersion;
+use crate::common::schema::TableVersion;
 use crate::writer::arrow_batch::ColumnWriter;
 use crate::writer::local_storage::LocalStorage;
 use crate::writer::object_storage::ObjectStorage;
@@ -54,7 +54,7 @@ pub struct WorkerConfig {
     pub max_delay: Duration,
     pub max_buffered_bytes: Option<usize>,
 
-    pub schema_version: SchemaVersion,
+    pub table_version: TableVersion,
     pub compression: Compression,
     pub trace_id_bloom_filter: bool,
     pub ablate: crate::writer::diagnostics::ablate::Ablate,
@@ -68,7 +68,7 @@ impl Default for WorkerConfig {
             max_delay: Duration::from_millis(250),
             max_buffered_bytes: Some(crate::common::compute_resources::default_byte_budget()),
 
-            schema_version: SchemaVersion::default(),
+            table_version: TableVersion::default(),
             compression: Compression::ZSTD(Default::default()),
             trace_id_bloom_filter: false,
             ablate: crate::writer::diagnostics::ablate::Ablate::Off,
@@ -401,7 +401,7 @@ struct Worker {
 
 impl Worker {
     fn new(index: usize, shared: Arc<Shared>) -> Self {
-        let columns = ColumnWriter::new(shared.config.schema_version);
+        let columns = ColumnWriter::new(shared.config.table_version);
         Self {
             index,
             shared,
@@ -496,7 +496,7 @@ impl Worker {
         let started = Instant::now();
         let columns = std::mem::replace(
             &mut self.columns,
-            ColumnWriter::new(self.shared.config.schema_version),
+            ColumnWriter::new(self.shared.config.table_version),
         );
         let rows = columns.rows();
         self.shared.records.fetch_sub(rows, Ordering::AcqRel);
@@ -538,7 +538,7 @@ impl Worker {
                         day,
                         batches: &batches,
                         compression: self.shared.config.compression,
-                        schema_version: self.shared.config.schema_version,
+                        table_version: self.shared.config.table_version,
                         trace_id_bloom_filter: self.shared.config.trace_id_bloom_filter,
                     })
                 })?;

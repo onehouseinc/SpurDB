@@ -42,7 +42,7 @@ fn app(dir: &std::path::Path) -> axum::Router {
         dir.to_str().unwrap(),
         None,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: Duration::from_millis(20),
             max_bytes: 5 * 1024 * 1024,
             max_buffered_bytes: None,

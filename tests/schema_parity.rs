@@ -732,14 +732,13 @@ fn written_schema() -> Vec<(String, arrow::datatypes::DataType)> {
         }
         let file = std::fs::File::open(&path).expect("open parquet");
         let reader = ParquetRecordBatchReaderBuilder::try_new(file).expect("read parquet");
-        let properties = reader
+        assert!(!reader
             .metadata()
             .file_metadata()
             .key_value_metadata()
-            .expect("V1 metadata");
-        assert!(properties.iter().any(|entry| entry.key
-            == spurdb::common::schema::VERSION_METADATA_KEY
-            && entry.value.as_deref() == Some("V1")));
+            .is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry.key == "spurdb.schema-version")));
         let schema = reader.schema().clone();
         assert_eq!(schema.fields().len(), 43);
         assert_eq!(

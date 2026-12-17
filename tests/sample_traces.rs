@@ -227,7 +227,7 @@ async fn writer() -> (String, std::path::PathBuf) {
         dir.to_str().unwrap(),
         None,
         WorkerConfig {
-            schema_version: spurdb::common::schema::SchemaVersion::V1,
+            table_version: spurdb::common::schema::TableVersion::V1,
             max_delay: std::time::Duration::from_millis(20),
             threads: 1,
             ..WorkerConfig::default()

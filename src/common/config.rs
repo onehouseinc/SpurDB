@@ -75,7 +75,7 @@ pub struct BatchTuning {
 pub struct SinkConfig {
     /// `SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS`
     pub max_in_flight_file_uploads: usize,
-    pub schema_version: crate::common::schema::SchemaVersion,
+    pub table_version: crate::common::schema::TableVersion,
     /// Where the trace table lives and in which format.
     pub table: TableLocation,
     /// `SPURDB_TRACE_TABLE_COMPRESSION`
@@ -89,7 +89,7 @@ pub struct SinkConfig {
 
 #[derive(Debug, Clone)]
 pub struct IcebergConfig {
-    pub schema_version: crate::common::schema::SchemaVersion,
+    pub table_version: crate::common::schema::TableVersion,
     pub namespace: String,
     pub table: String,
     /// `SPURDB_ICEBERG_CATALOG`
@@ -201,7 +201,7 @@ impl Config {
                     "SPURDB_WRITER_MAX_IN_FLIGHT_FILE_UPLOADS",
                     crate::common::compute_resources::default_max_in_flight_file_uploads(),
                 )?,
-                schema_version: schema_version()?,
+                table_version: table_version()?,
                 compression: compression("SPURDB_TRACE_TABLE_COMPRESSION")?,
                 trace_id_bloom_filter: on_off("SPURDB_TRACE_ID_BLOOM_FILTER", false)?,
                 iceberg: iceberg_config(&table)?,
@@ -254,7 +254,7 @@ impl Config {
 
 #[derive(Debug, Clone)]
 pub struct ReadConfig {
-    pub schema_version: crate::common::schema::SchemaVersion,
+    pub table_version: crate::common::schema::TableVersion,
     /// `SPURDB_QUERY_HOST`
     pub addr: String,
     pub source: ReadSource,
@@ -295,7 +295,7 @@ pub fn read_config_from_env(storage_path: &str) -> Result<ReadConfig, ConfigErro
         None => parquet_source(&table)?,
     };
     Ok(ReadConfig {
-        schema_version: schema_version()?,
+        table_version: table_version()?,
         addr,
         source,
         query_timeout: Duration::from_millis(parse("SPURDB_QUERY_TIMEOUT_MS", 60_000)?),
@@ -333,8 +333,8 @@ fn writer_thread_count() -> Result<usize, ConfigError> {
     Ok(count)
 }
 
-fn schema_version() -> Result<crate::common::schema::SchemaVersion, ConfigError> {
-    const VAR: &str = "SPURDB_TRACE_TABLE_SCHEMA_VERSION";
+fn table_version() -> Result<crate::common::schema::TableVersion, ConfigError> {
+    const VAR: &str = "SPURDB_TRACE_TABLE_VERSION";
     let value = string(VAR, "V1");
     value.trim().parse().map_err(|_| ConfigError::Invalid {
         var: VAR,
@@ -578,7 +578,7 @@ fn iceberg_config(location: &TableLocation) -> Result<Option<IcebergConfig>, Con
     };
 
     Ok(Some(IcebergConfig {
-        schema_version: schema_version()?,
+        table_version: table_version()?,
         namespace: namespace.to_string(),
         table: table.to_string(),
         catalog,
@@ -1023,7 +1023,7 @@ mod tests {
             "SPURDB_WRITER_HOST",
             "SPURDB_GRPC_ADDR",
             "SPURDB_WRITER_NUM_THREADS",
-            "SPURDB_TRACE_TABLE_SCHEMA_VERSION",
+            "SPURDB_TRACE_TABLE_VERSION",
             "SPURDB_TABLE_FORMAT",
             "SPURDB_DATABASE_NAME",
             "SPURDB_TRACE_TABLE_NAME",
@@ -1091,35 +1091,35 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_defaults_to_v1_for_writers_and_queries() {
-        use crate::common::schema::SchemaVersion;
+    fn table_version_defaults_to_v1_for_writers_and_queries() {
+        use crate::common::schema::TableVersion;
         let writer = with_env(&[], || Config::from_env(&storage())).unwrap();
-        assert_eq!(writer.sink.schema_version, SchemaVersion::V1);
-        assert_eq!(read_env(&[]).unwrap().schema_version, SchemaVersion::V1);
-        let writer = with_env(&[("SPURDB_TRACE_TABLE_SCHEMA_VERSION", "V1")], || {
+        assert_eq!(writer.sink.table_version, TableVersion::V1);
+        assert_eq!(read_env(&[]).unwrap().table_version, TableVersion::V1);
+        let writer = with_env(&[("SPURDB_TRACE_TABLE_VERSION", "V1")], || {
             Config::from_env(&storage())
         })
         .unwrap();
-        assert_eq!(writer.sink.schema_version, SchemaVersion::V1);
+        assert_eq!(writer.sink.table_version, TableVersion::V1);
         assert_eq!(
-            read_env(&[("SPURDB_TRACE_TABLE_SCHEMA_VERSION", "V1")])
+            read_env(&[("SPURDB_TRACE_TABLE_VERSION", "V1")])
                 .unwrap()
-                .schema_version,
-            SchemaVersion::V1
+                .table_version,
+            TableVersion::V1
         );
         for value in ["V2", "v1", "1", "unknown"] {
-            let vars = [("SPURDB_TRACE_TABLE_SCHEMA_VERSION", value)];
+            let vars = [("SPURDB_TRACE_TABLE_VERSION", value)];
             assert!(matches!(
                 with_env(&vars, || Config::from_env(&storage())),
                 Err(ConfigError::Invalid {
-                    var: "SPURDB_TRACE_TABLE_SCHEMA_VERSION",
+                    var: "SPURDB_TRACE_TABLE_VERSION",
                     ..
                 })
             ));
             assert!(matches!(
                 read_env(&vars),
                 Err(ConfigError::Invalid {
-                    var: "SPURDB_TRACE_TABLE_SCHEMA_VERSION",
+                    var: "SPURDB_TRACE_TABLE_VERSION",
                     ..
                 })
             ));
@@ -2044,7 +2044,7 @@ mod tests {
     fn read_env(vars: &[(&str, &str)]) -> Result<ReadConfig, ConfigError> {
         let _guard = ENV_LOCK.lock().unwrap();
         let mut all: Vec<(&str, Option<&str>)> = [
-            "SPURDB_TRACE_TABLE_SCHEMA_VERSION",
+            "SPURDB_TRACE_TABLE_VERSION",
             "SPURDB_TABLE_FORMAT",
             "SPURDB_DATABASE_NAME",
             "SPURDB_TRACE_TABLE_NAME",

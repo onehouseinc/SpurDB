@@ -104,7 +104,7 @@ async fn own_deadline_flushes_and_acknowledges_durable_v1_data_without_a_shared_
     for batch in batches {
         spurdb::common::schema::validate_arrow_schema(
             batch.schema().as_ref(),
-            spurdb::common::schema::SchemaVersion::V1,
+            spurdb::common::schema::TableVersion::V1,
         )
         .unwrap();
     }

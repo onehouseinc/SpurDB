@@ -30,7 +30,6 @@ pub(crate) fn check_encode_fault() -> Result<(), parquet::errors::ParquetError> 
 
 pub fn trace_writer_properties(
     compression: Compression,
-    version: crate::common::schema::SchemaVersion,
     trace_id_bloom_filter: bool,
 ) -> WriterProperties {
     let mut builder = WriterProperties::builder()
@@ -44,18 +43,13 @@ pub fn trace_writer_properties(
             .set_column_bloom_filter_enabled(trace_id.clone(), true)
             .set_column_bloom_filter_fpp(trace_id, 0.01);
     }
-    builder
-        .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-            crate::common::schema::VERSION_METADATA_KEY.to_string(),
-            Some(version.as_str().to_string()),
-        )]))
-        .build()
+    builder.build()
 }
 
 pub fn encode_traces(
     batches: &[RecordBatch],
     compression: Compression,
-    version: crate::common::schema::SchemaVersion,
+    version: crate::common::schema::TableVersion,
     trace_id_bloom_filter: bool,
 ) -> Result<Vec<u8>, parquet::errors::ParquetError> {
     check_encode_fault()?;
@@ -63,7 +57,7 @@ pub fn encode_traces(
         .map_err(|error| parquet::errors::ParquetError::General(error.to_string()))?;
     encode_with(
         batches,
-        trace_writer_properties(compression, version, trace_id_bloom_filter),
+        trace_writer_properties(compression, trace_id_bloom_filter),
     )
 }
 
@@ -122,7 +116,7 @@ impl crate::writer::table_writer::TableWriter for ParquetWriter {
         let bytes = encode_traces(
             input.batches,
             input.compression,
-            input.schema_version,
+            input.table_version,
             input.trace_id_bloom_filter,
         )
         .map_err(|error| crate::common::error::SinkError::Encode(error.to_string()))?;
@@ -187,11 +181,7 @@ mod zstd_level_tests {
             RecordBatch::try_from_iter([("trace_id", trace_id), ("span_id", span_id)]).unwrap();
         let bytes = encode_with(
             &[batch],
-            trace_writer_properties(
-                Compression::UNCOMPRESSED,
-                crate::common::schema::SchemaVersion::V1,
-                true,
-            ),
+            trace_writer_properties(Compression::UNCOMPRESSED, true),
         )
         .unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
@@ -220,11 +210,7 @@ mod zstd_level_tests {
         let batch = RecordBatch::try_from_iter([("trace_id", trace_id)]).unwrap();
         let bytes = encode_with(
             &[batch],
-            trace_writer_properties(
-                Compression::UNCOMPRESSED,
-                crate::common::schema::SchemaVersion::V1,
-                false,
-            ),
+            trace_writer_properties(Compression::UNCOMPRESSED, false),
         )
         .unwrap();
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
