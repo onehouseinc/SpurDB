@@ -9,12 +9,12 @@ use arrow::array::new_null_array;
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use parquet::basic::Compression;
-use spurdb::common::schema::{arrow_schema, col, SchemaVersion};
+use spurdb::common::schema::{arrow_schema, col, TableVersion};
 use spurdb::writer::arrow_batch::TableBatch;
 use spurdb::writer::sink::Table;
 
 fn batch() -> RecordBatch {
-    let schema = arrow_schema(SchemaVersion::V1);
+    let schema = arrow_schema(TableVersion::V1);
     let columns = schema
         .fields()
         .iter()
@@ -123,7 +123,7 @@ fn trace_encoder_rejects_schema_drift_in_every_batch() {
         let error = spurdb::writer::parquet::encode_traces(
             &[valid.clone(), invalid],
             Compression::UNCOMPRESSED,
-            SchemaVersion::V1,
+            TableVersion::V1,
             false,
         )
         .expect_err(name);
@@ -135,7 +135,7 @@ fn trace_encoder_rejects_schema_drift_in_every_batch() {
     assert!(spurdb::writer::parquet::encode_traces(
         &[valid],
         Compression::UNCOMPRESSED,
-        SchemaVersion::V1,
+        TableVersion::V1,
         false
     )
     .is_ok());
@@ -192,7 +192,7 @@ async fn iceberg_validates_all_batches_before_creating_data_files() {
         catalog,
         "test",
         "traces",
-        SchemaVersion::V1,
+        TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await
@@ -237,7 +237,7 @@ async fn existing_iceberg_partition_must_match_v1() {
             .properties(std::collections::HashMap::from([
                 ("spurdb.table-version".into(), "3".into()),
                 (
-                    spurdb::common::schema::VERSION_METADATA_KEY.into(),
+                    spurdb::common::schema::LEGACY_SCHEMA_KEY.into(),
                     "V1".into(),
                 ),
             ]))
@@ -272,7 +272,7 @@ async fn existing_iceberg_partition_must_match_v1() {
             catalog.clone(),
             "test",
             case,
-            SchemaVersion::V1,
+            TableVersion::V1,
             std::time::Duration::ZERO,
         )
         .await
@@ -296,6 +296,6 @@ fn nested_field_labels_and_catalog_metadata_do_not_change_logical_types() {
     );
     let tags = Field::new("tags", DataType::List(Arc::new(element)), true);
     let batch = changed_field(&batch, col::TAGS, tags);
-    spurdb::common::schema::validate_arrow_schema(batch.schema().as_ref(), SchemaVersion::V1)
+    spurdb::common::schema::validate_arrow_schema(batch.schema().as_ref(), TableVersion::V1)
         .unwrap();
 }

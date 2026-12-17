@@ -219,7 +219,7 @@ impl View {
                     empty_traces()
                 } else {
                     let unsupported: u64 = conn.query_row(
-                        &format!("SELECT count(*) FROM parquet_kv_metadata('{}') WHERE decode(key) = '{}' AND (value IS NULL OR decode(value) <> 'V1')", quote(glob), crate::common::schema::VERSION_METADATA_KEY),
+                        &format!("SELECT count(*) FROM parquet_kv_metadata('{}') WHERE decode(key) = '{}' AND (value IS NULL OR decode(value) <> 'V1')", quote(glob), crate::common::schema::LEGACY_SCHEMA_KEY),
                         [], |row| row.get(0),
                     ).map_err(engine_err)?;
                     if unsupported > 0 {
@@ -634,12 +634,12 @@ impl DuckDbEngine {
         Self::new(Source::Iceberg { catalog, table }).await
     }
 
-    pub async fn new_with_schema(
+    pub async fn new_with_table_version(
         source: Source,
-        version: crate::common::schema::SchemaVersion,
+        version: crate::common::schema::TableVersion,
     ) -> Result<Self, ReadError> {
         match version {
-            crate::common::schema::SchemaVersion::V1 => Self::new(source).await,
+            crate::common::schema::TableVersion::V1 => Self::new(source).await,
         }
     }
 
@@ -658,6 +658,9 @@ impl DuckDbEngine {
             }
             Source::Parquet { location } => {
                 let location = parquet_location(&location)?;
+                crate::common::table_properties::check_parquet(&location)
+                    .await
+                    .map_err(engine_err)?;
                 let allowed = format!("{location}/");
                 (
                     Source::Parquet {

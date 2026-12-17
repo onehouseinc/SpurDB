@@ -67,7 +67,7 @@ async fn engine(tag: &str) -> DuckDbEngine {
         Arc::clone(&catalog),
         "spurdb",
         "traces",
-        spurdb::common::schema::SchemaVersion::V1,
+        spurdb::common::schema::TableVersion::V1,
         std::time::Duration::ZERO,
     )
     .await

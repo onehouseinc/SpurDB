@@ -52,7 +52,7 @@ pub async fn prepare(
         }
         ReadSource::Parquet { location } => Source::Parquet { location },
     };
-    let engine = Arc::new(DuckDbEngine::new_with_schema(source, cfg.schema_version).await?);
+    let engine = Arc::new(DuckDbEngine::new_with_table_version(source, cfg.table_version).await?);
     let limits = Limits {
         timeout: cfg.query_timeout,
         max_rows: cfg.max_rows,

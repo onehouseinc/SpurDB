@@ -69,7 +69,7 @@ async fn snapshots_prune_partitions_pin_old_queries_and_survive_refresh_failure(
     let cfg = IcebergConfig {
         namespace: "test".into(),
         table: "traces".into(),
-        schema_version: crate::common::schema::SchemaVersion::V1,
+        table_version: crate::common::schema::TableVersion::V1,
         catalog: CatalogKind::Memory,
         catalog_uri: None,
         warehouse,

@@ -456,7 +456,7 @@ fn a_file_is_invisible_under_its_final_name_until_complete() {
     let big = "x".repeat(64 * 1024);
     let col: StringArray = (0..512).map(|_| Some(big.as_str())).collect();
     let start: TimestampMicrosecondArray = (0..512).map(|_| Some(1_000)).collect();
-    let schema = spurdb::common::schema::arrow_schema(spurdb::common::schema::SchemaVersion::V1);
+    let schema = spurdb::common::schema::arrow_schema(spurdb::common::schema::TableVersion::V1);
     let mut columns = schema
         .fields()
         .iter()

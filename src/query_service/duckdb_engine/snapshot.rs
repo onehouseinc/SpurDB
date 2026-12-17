@@ -79,11 +79,6 @@ impl Snapshots {
             .load_table(&self.table)
             .await
             .map_err(engine_err)?;
-        crate::common::schema::check_schema_version(
-            &table,
-            crate::common::schema::SchemaVersion::V1,
-        )
-        .map_err(engine_err)?;
         let metadata = table
             .metadata_location()
             .ok_or_else(|| ReadError::Internal("table has no metadata location".into()))?
@@ -98,6 +93,9 @@ impl Snapshots {
         {
             return Ok(published);
         }
+        crate::common::table_properties::check_iceberg(&table, false)
+            .await
+            .map_err(engine_err)?;
         let body = with_derived(&format!(
             "SELECT * FROM iceberg_scan('{}')",
             quote(&metadata)

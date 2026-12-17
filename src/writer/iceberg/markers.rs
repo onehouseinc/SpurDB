@@ -491,7 +491,10 @@ async fn recover_with(
         .await
         .map_err(|e| SinkError::Storage(format!("recover: load {ident:?}: {e}")))?;
     // On another layout, stamping `day(start_time)` would be a wrong commit.
-    crate::writer::iceberg::table::check_table_version(&table)?;
+    let version = crate::common::table_properties::check_iceberg(&table, true)
+        .await?
+        .unwrap_or_default();
+    crate::writer::iceberg::table::validate_writer_table(&table, version)?;
     let file_io = table.file_io().clone();
     let location = table.metadata().location().to_string();
     let store = match cache.take() {

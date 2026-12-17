@@ -58,7 +58,7 @@ pub async fn prepare(
         max_bytes: config.batch.max_bytes,
         max_delay: config.batch.max_delay,
         max_buffered_bytes: config.batch.max_buffered_bytes,
-        schema_version: config.sink.schema_version,
+        table_version: config.sink.table_version,
         compression: codec,
         trace_id_bloom_filter: config.sink.trace_id_bloom_filter,
         ablate,
@@ -73,6 +73,8 @@ pub async fn prepare(
         crate::writer::workers::Workers::with_table_writer(Arc::new(writer), worker_config)?
     } else {
         let table = &config.sink.table;
+        crate::common::table_properties::init_parquet(&table.url(), config.sink.table_version)
+            .await?;
         // Rooted one level above the table directory, which the Parquet writer adds.
         let root = table.type_dir();
         let storage: Arc<dyn crate::writer::storage_writer::StorageWriter> =

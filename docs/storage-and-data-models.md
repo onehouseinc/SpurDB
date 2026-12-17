@@ -19,6 +19,30 @@ SpurDB stores every span as one row in a single trace table. By default it is an
 
 By default the table is an Iceberg table: the namespace is the database name, the table name is `traces_table`, and its `data/` and `metadata/` folders sit in the table directory. SpurDB keeps its own files in a `.spurdb/` folder beside them; recovery markers are in `.spurdb/markers/`.
 
+### Table properties
+
+The writer stores the table version once per table in `.spurdb/spurdb.properties`.
+For the default table, the path is `<storage-path>/default_db/traces/traces_table/.spurdb/spurdb.properties` for both Iceberg and Parquet.
+
+```properties
+spurdb.table-version=V1
+```
+
+The version selects the column definitions and storage conventions for the chosen format.
+It is independent of Apache Iceberg's own format version. The writer checks the file
+before accepting requests. Readers never create it. Keep the file with the table
+when copying or backing up data. A missing version in the file, duplicate key or
+unknown version causes startup to fail. Editing the file does not migrate data.
+
+**Existing tables.** Replace `SPURDB_TRACE_TABLE_SCHEMA_VERSION` with
+`SPURDB_TRACE_TABLE_VERSION` (default `V1`). New files no longer carry
+`spurdb.schema-version` in their Parquet footers and new Iceberg tables no longer
+store either SpurDB version key in the catalog.
+
+- Standalone Parquet readers still accept legacy files with a V1 footer or no version key. The writer creates the properties file on first open.
+- An Iceberg table with the previous `spurdb.table-version=3` gets the file after the writer validates the schema and partition spec. Its existing data and catalog properties stay in place.
+- Iceberg layout 2 uses timestamps without a time zone. It remains readable with `--services query_service`. Drain pending commits using the old writer before moving writes to a new table. The new writer refuses layout 2 and unmarked Iceberg tables.
+
 ### Partitioning
 
 Both formats partition by the **UTC calendar day of each span's `start_time`**, the span's start time supplied by the client. Iceberg applies `day(start_time)` through the partition field `start_time_day`, producing paths such as `data/start_time_day=2026-11-17/`. The Parquet format uses `date=2026-11-17/` for the same UTC date.
@@ -98,7 +122,7 @@ Each span has a `type` describing the operation it records:
 
 In SpurDB, **each row in the `traces` table represents a span**. The combination of `trace_id` and `span_id` identifies a span.
 
-SpurDB maintains schema versions for the trace table. The current build supports only `V1`, selected by `SPURDB_TRACE_TABLE_SCHEMA_VERSION` (default: `V1`). V1 has a flat set of 43 top-level columns; their names, types and descriptions appear below in the writer's physical order for Parquet and newly created Iceberg tables. All columns are nullable.
+The trace schema is defined by the [table version](#table-properties). V1 has a flat set of 43 top-level columns; their names, types and descriptions appear below in the writer's physical order for Parquet and newly created Iceberg tables. All columns are nullable.
 
 | Column | Subfield | Type | Description |
 |---|---|---|---|
