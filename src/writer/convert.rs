@@ -28,6 +28,13 @@ const OBSERVATION_MODEL: Key = "trace.observation.model.name";
 const OBSERVATION_MODEL_PARAMETERS: Key = "trace.observation.model.parameters";
 const OBSERVATION_USAGE: Key = "trace.observation.usage_details";
 const OBSERVATION_COST: Key = "trace.observation.cost_details";
+const OPENINFERENCE_USAGE: &[(&str, &str)] = &[
+    ("llm.token_count.prompt", "input"),
+    ("llm.token_count.completion", "output"),
+    ("llm.token_count.total", "total"),
+];
+const CLAUDE_USAGE: &[(&str, &str)] = &[("input_tokens", "input"), ("output_tokens", "output")];
+const COST_TOTAL_KEYS: &[Key] = &["llm.cost.total", "operation.cost"];
 const OBSERVATION_COMPLETION_START: Key = "trace.observation.completion_start_time";
 const OBSERVATION_PROMPT_NAME: Key = "trace.observation.prompt.name";
 const OBSERVATION_PROMPT_VERSION: Key = "trace.observation.prompt.version";
@@ -755,11 +762,46 @@ fn usage_map(attrs: &Attrs) -> HashMap<String, i64> {
     for (_, name, n) in found {
         out.entry(name.to_string()).or_insert(n);
     }
+    if ["input", "output", "total"]
+        .iter()
+        .all(|key| out.contains_key(*key))
+    {
+        return out;
+    }
+    // A total already fixes the measurement; more buckets from another convention would
+    // contradict it. This also stops a later convention after one supplies a total.
+    if out.contains_key("total") {
+        return out;
+    }
+    // Another convention only fills buckets GenAI left out, never `total`: a foreign total
+    // can contradict input and output (GenAI 111 + 1201 with an OpenInference total of 848),
+    // and `promote_usage` derives it from the buckets actually stored.
+    let genai_filled = !out.is_empty();
+    for &(key, name) in OPENINFERENCE_USAGE.iter().chain(CLAUDE_USAGE) {
+        if out.contains_key("total") {
+            break;
+        }
+        if name == "total" && genai_filled {
+            continue;
+        }
+        if let Some(n) = attr(attrs, key).and_then(usage_count) {
+            out.entry(name.to_string()).or_insert(n);
+        }
+    }
     out
 }
 
 fn normalize_usage(v: f64) -> Option<i64> {
     (v.is_finite() && v >= 0.0).then_some(v as i64)
+}
+
+fn numeric(v: &AnyValue) -> Option<f64> {
+    match v {
+        AnyValue::Int(i) => Some(*i as f64),
+        AnyValue::Double(d) => d.is_finite().then_some(*d),
+        AnyValue::Str(s) => s.parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
 }
 
 fn usage_count(v: &AnyValue) -> Option<i64> {
@@ -770,17 +812,23 @@ fn usage_count(v: &AnyValue) -> Option<i64> {
 }
 
 fn cost_map(attrs: &Attrs) -> HashMap<String, f64> {
-    let Some(raw) = attr(attrs, OBSERVATION_COST) else {
-        return HashMap::new();
-    };
-    let Ok(serde_json::Value::Object(obj)) =
-        serde_json::from_str::<serde_json::Value>(&raw.as_column_string())
-    else {
-        return HashMap::new();
-    };
-    obj.into_iter()
-        .filter_map(|(k, v)| Some((k, v.as_f64()?)))
-        .collect()
+    // A malformed object falls back like a missing one, as usage already does.
+    if let Some(raw) = attr(attrs, OBSERVATION_COST) {
+        if let Ok(serde_json::Value::Object(obj)) =
+            serde_json::from_str::<serde_json::Value>(&raw.as_column_string())
+        {
+            return obj
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v.as_f64()?)))
+                .collect();
+        }
+    }
+    for &key in COST_TOTAL_KEYS {
+        if let Some(total) = attr(attrs, key).and_then(numeric) {
+            return HashMap::from([("total".to_string(), total)]);
+        }
+    }
+    HashMap::new()
 }
 
 /// Adds `total` if absent, summed over every bucket.
