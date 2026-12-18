@@ -454,6 +454,7 @@ fn observation_type(span: &Span) -> String {
         .or_else(|| lookup("gen_ai.operation.name", GENAI_OPERATION_TYPES))
         .or_else(|| lookup("genkit:metadata:subtype", GENKIT_TYPES))
         .or_else(|| vercel_ai_type(a))
+        .or_else(|| claude_code_type(a))
         .or_else(|| {
             ["gen_ai.tool.name", "gen_ai.tool.call.id"]
                 .iter()
@@ -577,6 +578,15 @@ fn vercel_ai_type(attrs: &Attrs) -> Option<&'static str> {
         _ if has_model && generation => Some("GENERATION"),
         _ if has_model && embedding => Some("EMBEDDING"),
         _ if !generation && !embedding && vercel_op(attrs, &["ai.toolCall"]) => Some("TOOL"),
+        _ => None,
+    }
+}
+
+fn claude_code_type(attrs: &Attrs) -> Option<&'static str> {
+    match str_meaningful(attrs, "span.type")? {
+        "claude_code.interaction" => Some("AGENT"),
+        "claude_code.llm_request" => Some("GENERATION"),
+        t if t.starts_with("claude_code.tool") => Some("TOOL"),
         _ => None,
     }
 }

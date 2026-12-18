@@ -66,6 +66,28 @@ fn genai_operation_name() {
 }
 
 #[test]
+fn claude_code_span_types() {
+    for (span_type, want) in [
+        ("claude_code.interaction", "AGENT"),
+        ("claude_code.llm_request", "GENERATION"),
+        ("claude_code.tool", "TOOL"),
+        ("claude_code.tool.blocked_on_user", "TOOL"),
+        ("claude_code.tool.execution", "TOOL"),
+        ("claude_code.hook", "SPAN"),
+    ] {
+        assert_eq!(ty(&[("span.type", s(span_type))]), want, "{span_type}");
+    }
+    assert_eq!(
+        ty(&[
+            ("span.type", s("claude_code.tool.execution")),
+            ("model", s("claude-opus-4-8")),
+        ]),
+        "TOOL",
+        "an explicit Claude Code tool type beats the model fallback"
+    );
+}
+
+#[test]
 fn mappers_apply_in_priority_order() {
     let tool_with_model = [
         ("openinference.span.kind", s("TOOL")),
