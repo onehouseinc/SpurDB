@@ -125,7 +125,7 @@ A write request returns `200` after its data files and recovery markers are dura
 | `SPURDB_WRITER_NUM_IO_THREADS` | effective core count | Async I/O threads for request handling and uploads, shared by every service in the process |
 | `SPURDB_BATCH_MAX_BYTES` | `134217728` (128 MiB) | Buffered bytes per worker that trigger a flush |
 | `SPURDB_WRITER_BATCH_TIMEOUT_MS` | `250` | Flush a non-empty batch after this long, whatever its size. Encoding and upload take additional time |
-| `SPURDB_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest decompressed write request over HTTP or gRPC. `off` removes the limit |
+| `SPURDB_MAX_BODY_BYTES` | `16777216` (16 MiB) | Largest decompressed write request over HTTP or gRPC. `off` removes the HTTP limit; gRPC keeps the 16 MiB default as its ceiling, because OTLP requires a receive limit. Set an explicit value to raise or lower both |
 | `SPURDB_MAX_IN_FLIGHT_BYTES` | 10% of effective memory | Total body bytes of HTTP and gRPC requests being handled at once. `off` removes the limit. One request larger than the budget can run when the writer is idle |
 | `SPURDB_MAX_BUFFERED_BYTES` | 10% of effective memory | Queued, buffered and flushing bytes at which the writer pushes back on new requests. `off` removes the limit. It is not a process memory cap |
 | `SPURDB_RATE_LIMIT_PER_CORE` | `500` | Write requests per second per effective core |

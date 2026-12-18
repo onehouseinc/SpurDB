@@ -4,6 +4,7 @@
 //! OTLP/gRPC `TraceService/Export`: same limits, conversion and durable ack as HTTP.
 //! There is no authentication; an `authorization` metadata entry is ignored.
 
+use crate::common::config::DEFAULT_MAX_BODY_BYTES;
 use crate::common::telemetry;
 use crate::writer::endpoint::{admit, AppState};
 use crate::writer::endpoint::{check_rate_limit, submit_spans, WriteError};
@@ -145,6 +146,15 @@ struct RetryInfo {
     retry_delay: Option<prost_types::Duration>,
 }
 
+/// The decompressed-message limit Tonic enforces before the handler runs.
+/// OTLP requires a receive limit even after decompression, so `off`
+/// (`SPURDB_MAX_BODY_BYTES=off`, which removes the HTTP limit) falls back
+/// to the default ceiling here instead of removing it; an explicit value,
+/// larger or smaller, applies as written.
+fn decoding_limit(max_body_bytes: Option<usize>) -> usize {
+    max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES)
+}
+
 /// Tonic decodes a message before the handler checks rate limits or admission,
 /// so bound the memory held by concurrent decompressions and protobuf decodes.
 const MAX_CONCURRENT_DECODES: usize = 16;
@@ -256,8 +266,7 @@ async fn serve_with_permits<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    // The same byte limit as HTTP, applied to the decompressed message.
-    let body_limit = state.max_body_bytes.unwrap_or(usize::MAX);
+    let body_limit = decoding_limit(state.max_body_bytes);
     let service = TraceServiceServer::new(ExportHandler::new(state))
         .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
         .max_decoding_message_size(body_limit);
@@ -270,6 +279,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoding_limit_stays_finite_when_the_body_limit_is_off() {
+        assert_eq!(decoding_limit(None), DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(decoding_limit(Some(1024)), 1024);
+        assert_eq!(
+            decoding_limit(Some(64 * 1024 * 1024)),
+            64 * 1024 * 1024,
+            "an explicit limit above the default applies as written"
+        );
+    }
 
     #[test]
     fn a_rate_limit_carries_a_decodable_retry_hint() {

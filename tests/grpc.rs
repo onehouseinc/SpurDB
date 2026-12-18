@@ -321,6 +321,69 @@ async fn a_message_over_the_decoding_limit_is_resource_exhausted_without_retry_i
     stop(server).await;
 }
 
+/// An export whose encoded message is exactly `target` bytes, padded in the
+/// span name.
+fn sized_export(trace: u8, span: u8, target: usize) -> ExportTraceServiceRequest {
+    let mut request = export(trace, span);
+    let name = &mut request.resource_spans[0].scope_spans[0].spans[0].name;
+    *name = "x".repeat(target);
+    // Each padding byte is one encoded byte once the length prefix settles.
+    for _ in 0..3 {
+        let len = request.encoded_len();
+        if len == target {
+            break;
+        }
+        let name = &mut request.resource_spans[0].scope_spans[0].spans[0].name;
+        let keep = name.len() - (len - target);
+        name.truncate(keep);
+    }
+    assert_eq!(request.encoded_len(), target);
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_body_limit_off_grpc_keeps_the_default_ceiling() {
+    // `SPURDB_MAX_BODY_BYTES=off` removes the HTTP limit; OTLP still
+    // requires a gRPC receive limit, so the default ceiling applies.
+    let limit = spurdb::common::config::DEFAULT_MAX_BODY_BYTES;
+    let dir = tempdir("off-ceiling");
+    let server = start(state(&dir, None, permissive())).await;
+
+    for (trace, gzip) in [(0x21, false), (0x22, true)] {
+        let mut client = client(&server).await;
+        if gzip {
+            client = client.send_compressed(CompressionEncoding::Gzip);
+        }
+        client
+            .export(sized_export(trace, 0x01, limit - 1))
+            .await
+            .unwrap_or_else(|e| panic!("a message below the ceiling was rejected: {e}"));
+    }
+    assert_eq!(all_rows(&dir).await.len(), 2);
+
+    for gzip in [false, true] {
+        let mut client = client(&server).await;
+        if gzip {
+            client = client.send_compressed(CompressionEncoding::Gzip);
+        }
+        let status = client
+            .export(sized_export(0x23, 0x01, limit + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted, "gzip={gzip}");
+        assert!(
+            status.details().is_empty(),
+            "a permanent size rejection must not carry RetryInfo"
+        );
+    }
+    assert_eq!(
+        all_rows(&dir).await.len(),
+        2,
+        "an oversized export wrote a row"
+    );
+    stop(server).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rate_limited_export_carries_retry_info() {
     let dir = tempdir("rate-limit");
