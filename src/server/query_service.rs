@@ -51,6 +51,11 @@ pub async fn prepare(
             Source::Iceberg { catalog, table }
         }
         ReadSource::Parquet { location } => Source::Parquet { location },
+        #[cfg(feature = "hudi")]
+        ReadSource::Hudi { location } => {
+            tracing::info!(%location, "hudi source");
+            Source::Hudi { location }
+        }
     };
     let engine = Arc::new(DuckDbEngine::new_with_schema(source, cfg.schema_version).await?);
     let limits = Limits {
