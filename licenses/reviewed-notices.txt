@@ -16,3 +16,10 @@ duckdb duckdb/third_party/zstd/* licensed under both the BSD-style license .* an
 duckdb duckdb/third_party/mbedtls/* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later
 # miniz: a public-domain dedication "for any purpose, commercial or non-commercial".
 duckdb duckdb/third_party/miniz/miniz.cpp for any purpose, commercial or non-commercial
+# lz4 (`hudi` feature): lz4-sys builds only liblz4/lib (BSD-2-Clause); these files are not built.
+lz4-sys liblz4/build/meson/GetLz4LibraryVersion.py licensed under both the BSD-style license .* and the GPLv2
+lz4-sys liblz4/ossfuzz/fuzz_helpers.h licensed under both the BSD-style license .* and the GPLv2
+lz4-sys liblz4/programs/* GNU General Public License|GPL ?v2
+# xz (`hudi` feature): liblzma-sys builds only liblzma and tuklib (0BSD); these files are not built.
+liblzma-sys xz/lib/getopt* LGPL-2.1-or-later|GNU Lesser General Public
+liblzma-sys xz/extra/scanlzma/scanlzma.c GPL-2.0-or-later|GNU General Public License
