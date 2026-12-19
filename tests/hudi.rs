@@ -78,13 +78,15 @@ fn span(id: &str, day: u64) -> Span {
         name: "call".into(),
         start_time_unix_nano: 1_770_757_802_596_000_000 + day * DAY_NANOS,
         end_time_unix_nano: 1_770_757_803_796_000_000 + day * DAY_NANOS,
-        attributes: HashMap::from([
+        attributes: [
             (
                 "trace.observation.input".into(),
                 AnyValue::Str(format!("in-{id}")),
             ),
             ("http.route".into(), AnyValue::Str(format!("/{id}"))),
-        ]),
+        ]
+        .into_iter()
+        .collect(),
         ..Default::default()
     }
 }
