@@ -10,7 +10,6 @@ use crate::writer::workers::SpanWrite;
 use crate::writer::workers::{WorkerConfig, Workers};
 use iceberg::NamespaceIdent;
 use iceberg::TableIdent;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ async fn append(workers: &Workers, writer: &IcebergWriter, id: &str, start_nanos
                 trace_id: "trace".into(),
                 span_id: id.into(),
                 start_time_unix_nano: start_nanos,
-                resource_attributes: Arc::new(HashMap::new()),
+                resource_attributes: Arc::new(Default::default()),
                 ..Default::default()
             }],
             SpanWrite {
@@ -220,7 +219,7 @@ async fn hudi_snapshots_pin_old_queries_to_their_commit() {
                 trace_id: "trace".into(),
                 span_id: id.into(),
                 start_time_unix_nano: 1_770_757_802_596_000_000,
-                resource_attributes: Arc::new(HashMap::new()),
+                resource_attributes: Arc::new(Default::default()),
                 ..Default::default()
             }],
             SpanWrite {
