@@ -36,3 +36,5 @@ features = ["jemalloc", "duckdb-bundled", "dashboard", "grpc"]
 profile = "dist"
 locked = true
 strip = true
+# Files under data/ install to <prefix>; pip-release.yaml fetches the DuckDB extensions into it.
+data = "target/wheel-data"
