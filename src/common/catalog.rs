@@ -83,24 +83,31 @@ pub async fn catalog_from_config(
     if let Some(uri) = &cfg.catalog_uri {
         props.insert("uri".to_string(), uri.clone());
     }
+    if cfg.s3_path_style_access {
+        props.insert(
+            iceberg::io::S3_PATH_STYLE_ACCESS.to_string(),
+            "true".to_string(),
+        );
+    }
 
     let storage = storage_factory(cfg.catalog != crate::common::config::CatalogKind::Rest);
 
     let inner: Arc<dyn Catalog> = match cfg.catalog {
         // Not durable: a restart orphans every committed file.
-        crate::common::config::CatalogKind::Memory => Arc::new(
-            iceberg::memory::MemoryCatalogBuilder::default()
-                .with_storage_factory(Arc::clone(&storage))
-                .load(
-                    cfg.catalog.as_str(),
-                    HashMap::from([(
-                        iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
-                        cfg.warehouse.clone(),
-                    )]),
-                )
-                .await
-                .map_err(|e| SinkError::Storage(format!("build memory catalog: {e}")))?,
-        ),
+        crate::common::config::CatalogKind::Memory => {
+            let mut memory_props = props;
+            memory_props.insert(
+                iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
+                cfg.warehouse.clone(),
+            );
+            Arc::new(
+                iceberg::memory::MemoryCatalogBuilder::default()
+                    .with_storage_factory(Arc::clone(&storage))
+                    .load(cfg.catalog.as_str(), memory_props)
+                    .await
+                    .map_err(|e| SinkError::Storage(format!("build memory catalog: {e}")))?,
+            )
+        }
         crate::common::config::CatalogKind::Rest => Arc::new(
             iceberg_catalog_rest::RestCatalogBuilder::default()
                 .with_storage_factory(Arc::clone(&storage))
