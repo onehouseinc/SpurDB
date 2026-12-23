@@ -160,7 +160,7 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 ## Query Schema
 
-Two relations are queryable:
+Two relations hold the stored rows, and five read-side views are built on them (see [Views](#views)):
 
 - `traces`: every stored row. A span written more than once (an exporter retry, or the same export sent again) appears once per write.
 - `traces_latest`: one row per span, the one with the newest `written_at`. The dashboard reads this relation. Spans are grouped by `trace_id`, `span_id` and `start_time`, so time filters still prune partitions; writes of one span with different start times count as different spans.
@@ -178,7 +178,7 @@ Missing, empty, non-object or malformed JSON gives null totals.
 
 Map columns are read with subscripts, for example `attributes['http.response.status_code']`, which return the value or null. `map_keys`, `map_values` and `cardinality` are also available; `element_at` and `map_extract` return the value wrapped in a one-element list. `events` and the `*_details` columns are JSON text, read with `json_extract`, `json_extract_string` and `json_array_length`.
 
-Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces` and `traces_latest`. A query may call only these functions; any other is rejected with `function not allowed`:
+Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces`, `traces_latest` and the views. A query may call only these functions; any other is rejected with `function not allowed`:
 
 | Kind | Functions |
 |---|---|
@@ -191,7 +191,51 @@ Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces` and `t
 | Map | `element_at`, `map_extract`, `map_keys`, `map_values`, `cardinality` |
 | JSON | `json_extract`, `json_extract_string`, `json_array_length` |
 
-**NOTE:** The dashboard may estimate missing costs from model prices and token usage. Those estimates and the query-only columns are not written back into V1 data files.
+**NOTE:** The dashboard and the views may estimate missing costs from model prices and token usage. Those estimates and the query-only columns are not written back into V1 data files.
+
+## Views
+
+`llm_calls`, `tool_calls`, `errors`, `turns` and `sessions` answer cost, token, per-user and agent-shape questions without JSON parsing or knowing how roots are stored. Each reads `traces_latest`. A view name cannot be redefined by a CTE or qualified with a schema.
+
+| View | One row per | Columns besides `trace_id`, `span_id`, `parent_span_id`, `name`, `start_time`, `end_time`, `user_id`, `session_id` |
+|---|---|---|
+| `llm_calls` | `GENERATION` span | `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `total_tokens`, `cost`, `cost_estimated` |
+| `tool_calls` | `TOOL` span with a `gen_ai.tool.name` attribute | `tool_name`, `failed` |
+| `errors` | span with `observation_level = 'ERROR'` | `type`, `status_message` |
+
+| View | One row per | Columns |
+|---|---|---|
+| `turns` | trace whose root is a `claude_code.interaction` span | `trace_id`, `session_id`, `user_id`, `start_time`, `end_time`, `spans`, `input_tokens`, `output_tokens`, `cost`, `cost_estimated`, `cost_partial` |
+| `sessions` | trace session, over every trace | `session_id`, `user_id`, `traces`, `turns`, `start_time`, `end_time`, `spans`, `input_tokens`, `output_tokens`, `cost`, `cost_estimated`, `cost_partial` |
+
+- **Root.** A trace's root is its earliest span whose parent is NULL, empty or `t-<trace_id>` (the parent the writer stores for a parentless span), else its earliest span. `parent_span_id IS NULL` alone finds no roots.
+- **User and session.** A span without its own `user_id` or `session_id` takes the trace's: the root's value, else the earliest span's that has one. `turns` and `sessions` key on the trace's session, so a Claude Code subagent that carries its own session id counts toward the session that started it; `llm_calls`, `tool_calls` and `errors` keep each span's own id. Traces with no session form one `sessions` row whose `session_id` is NULL.
+- **Tokens.** `cache_read_tokens` is the first numeric `cache_read.input`, `cache_read_input` or `input_cache_read` in `provided_usage_details`, and `cache_write_tokens` the first of `cache_write.input`, `cache_write_input` or `input_cache_write`. Cache tokens are not priced.
+- **Cost.** Prices come from the list the dashboard uses (`SPURDB_DASHBOARD_MODEL_PRICES`, else the [built-in list](../src/pricing/model-prices.toml)), with the same matching: the longest pattern wins, then a Bedrock id such as `global.anthropic.claude-fable-5-2` is retried without its `[<region>.]anthropic.` prefix. In `llm_calls` a provided cost wins (`cost_estimated` false), usage of a priced model is priced (`cost_estimated` true), and anything else is NULL. `turns` and `sessions` add provided costs to the price of each model's summed usage, the dashboard's rule for its traces and sessions lists: `cost_estimated` says some part was priced and `cost_partial` that usage of an unpriced model was left out. Totals match the dashboard's up to floating-point rounding, since the sums are added in a different order. `turns` sums the whole trace, where the dashboard's `/api/traces` sums only spans in the requested range. A trace whose spans carry two session ids counts toward its root's session here, and toward the greatest id in the dashboard's sessions list. Model names are lowercased with SQL `lower`, which also lowercases non-ASCII letters; the dashboard lowercases ASCII only, so the two differ only for a model or pattern with non-ASCII capitals.
+- **`failed`.** A tool call failed when it or one of its children, such as `claude_code.tool.execution`, has `observation_level = 'ERROR'`.
+- **Scan cost.** User and session inheritance looks across each trace, so a `start_time` filter on a view is applied after the scan rather than pushed into it: every view query reads the whole table.
+
+## Agent write lineage
+
+When an agent's tool call starts a Spark job that writes a table, SpurDB records each commit under that tool call, so a reader can ask what an agent changed and revert it.
+
+```
+agent tool call (TRACEPARENT) -> spurdb run -- spark-submit job.py
+  -> OpenLineage listener -> POST /api/v1/lineage on the writer port -> spans in traces
+  -> agent_writes / agent_write_reverts -> scripts/spark/revert_agent_writes.py
+```
+
+- **`spurdb run -- <spark-submit|spark-sql|pyspark|spark-shell> ARGS`** adds the OpenLineage listener (keeping any `spark.extraListeners`), sends events to `SPURDB_LINEAGE_URL` (default `http://127.0.0.1:4318`), and sets the parent and root parent run to the agent's trace id as a UUID and the parent job to the tool call's span id, both from `TRACEPARENT`. It refuses to run without `TRACEPARENT`, since a write it cannot attribute cannot be found later, and refuses a `spark.openlineage.*` setting of the caller's that would override its own. It also refuses Spark Connect, because a shared server's application id would make the revert claim other callers' commits. It refuses `--remote`, `--master sc://…`, `spark.remote` and `spark.api.mode=connect`, whether given on the command line, in `--properties-file`, or in `spark-defaults.conf` (under `SPARK_CONF_DIR`, else `SPARK_HOME/conf`, else `../conf` next to the launcher found on `PATH`, symlinks resolved), and it refuses `SPARK_REMOTE` or a `MASTER=sc://…` environment variable. A local, in-process Connect server (`--remote local`) is refused too; that is conservative, since it belongs to this job alone. The check reads files the way Spark does but is not a full launcher, so it is conservative: a defaults file it reads may be one Spark would have skipped. `--conf k=v`, `--conf=k=v` and `-c k=v` are all read; arguments after the application file are the job's and are passed unchanged. A `spark.extraListeners` set only in `spark-defaults.conf` is replaced, not merged, because a command-line setting wins. The `openlineage-spark` jar must be on the job's classpath, for example `--packages io.openlineage:openlineage-spark_2.12:1.56.0`.
+- **`POST /api/v1/lineage`** takes one OpenLineage run event as JSON. An event whose parent or root parent job namespace is `spurdb` is stored as an `EVENT` span: `trace_id` from the run id, `parent_span_id` the tool call, `span_id` a hash of the run id and event type (so a resent event replaces itself), `name` the job, `input`/`output` the event's datasets as JSON with sorted keys, and attributes `openlineage.event_type`, `openlineage.run_id`, `openlineage.parent_run_id`, `openlineage.job.namespace` and, on the application run `spurdb run` parented, `openlineage.spark.app_id`. `FAIL` and `ABORT` are errors. Other events, and job or dataset events, get a 200 and are not stored; a malformed event, including `inputs` or `outputs` that are not arrays, gets a 400. The ack means durable, as for `/v1/traces`.
+
+| View | One row per | Columns |
+|---|---|---|
+| `agent_writes` | dataset a `COMPLETE` event reports with a version | `trace_id`, `session_id`, `user_id`, `tool_span_id`, `job`, `run_id`, `committed_at`, `catalog`, `table_name`, `dataset_namespace`, `dataset_name`, `reported_snapshot_id`, `rows` |
+| `agent_write_reverts` | trace and table | `trace_id`, `session_id`, `user_id`, `catalog`, `table_name`, `dataset_namespace`, `dataset_name`, `reported_snapshot_ids`, `first_committed_at`, `last_committed_at`, `spark_app_ids`, `agent_started_at` |
+
+- **Which commits are the agent's.** Iceberg stamps every Spark commit with `spark.app.id`, and `spurdb run` starts a dedicated application, so the agent's commits are the snapshots carrying one of `spark_app_ids`. `reported_snapshot_id` is what OpenLineage reported and can name a later commit when two commit within moments (observed with Spark 3.4, Iceberg 1.11 and openlineage-spark 1.56: an append reported the next DELETE's snapshot), so it is a cross-check, not the list to revert, and a row can carry another commit's snapshot while an agent commit appears in no row. The revert plan lists the agent's commits.
+- **Reverting.** `spark-submit scripts/spark/revert_agent_writes.py --table <catalog.table> --app-ids <spark_app_ids> --snapshots <reported_snapshot_ids> --since <agent_started_at> [--apply]` sets `main` to the snapshot before the agent's first commit; commits before `--since` are never counted as the agent's. It refuses, changing nothing, when anyone else committed after that point, when the agent's first commit has no parent (it created or replaced the table), or when the restore point has expired. Without `--apply` it prints the plan: each snapshot it would revert, with its operation and application. Read it first: the app ids come from unauthenticated writes, like every row in `traces`, so anyone who can write spans can name an application. A commit whose outcome is unknown (for example a catalog error after the swap) reports `unknown`, not `refused`. The swap is Iceberg's compare-and-swap on the metadata it checked, so a commit landing in between fails the revert rather than being lost. Snapshots are not expired, so the agent's data stays readable by snapshot id until the table's own expiry removes it.
+- **Not covered yet.** Flink, Trino, DuckDB and Hudi tables. A shared Spark Connect session that `spurdb run` cannot see: one the job script opens itself, or one set in `spark-env.sh` or `SPARK_SUBMIT_OPTS`. A Homebrew or pip install whose `SPARK_HOME` is not next to the launcher needs `SPARK_HOME` set for its `spark-defaults.conf` to be checked.
 
 ## Types Mapping
 

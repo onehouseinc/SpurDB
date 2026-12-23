@@ -15,6 +15,7 @@ use spurdb::dashboard::{self, AppState, Prices, ReadClient, UiError};
 use spurdb::query_service::duckdb_engine::DuckDbEngine;
 use spurdb::query_service::execution_limits::Limits;
 use spurdb::query_service::flight_sql_service::ReadService;
+use spurdb::query_service::sql_policy::Views;
 use spurdb::writer::convert::convert;
 use spurdb::writer::otlp::{AnyValue, Span};
 use support::TestIcebergWriter;
@@ -86,6 +87,10 @@ async fn serve_read_with(tag: &str, spans: &[Span]) -> String {
 }
 
 async fn serve_read_flushes(tag: &str, flushes: &[&[Span]]) -> String {
+    serve_read_priced(tag, flushes, Prices::default()).await
+}
+
+async fn serve_read_priced(tag: &str, flushes: &[&[Span]], prices: Prices) -> String {
     let (sink, catalog) = table_of_flushes(tag, flushes).await;
     std::mem::forget(sink);
     let engine = DuckDbEngine::iceberg(
@@ -98,7 +103,11 @@ async fn serve_read_flushes(tag: &str, flushes: &[&[Span]]) -> String {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(ReadService::new(Arc::new(engine), Limits::default()).into_server())
+            .add_service(
+                ReadService::new(Arc::new(engine), Limits::default())
+                    .with_views(Views::new(&prices).expect("views"))
+                    .into_server(),
+            )
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
     );
     format!("http://{addr}")
@@ -546,6 +555,117 @@ async fn sessions_and_users_group() {
     assert_eq!(alice["cost_estimated"], true);
     let v = list_ok(&http, &url, "/api/users", &[("q", "LIC")]).await;
     assert_eq!(strs(&v, "user_id"), ["alice"]);
+}
+
+fn in_service(mut sp: Span, svc: &str) -> Span {
+    let mut r = spurdb::writer::otlp::Attrs::default();
+    r.insert("service.name".into(), s(svc));
+    sp.resource_attributes = Arc::new(r);
+    sp
+}
+
+/// `mix` has a child from a second service, which a filter on the root's service must still find.
+fn service_spans() -> Vec<Span> {
+    let root = |t: &str, start: u64, user: &str, sess: &str| {
+        span(
+            t,
+            "root",
+            "",
+            start,
+            vec![("user.id", s(user)), ("session.id", s(sess))],
+        )
+    };
+    vec![
+        in_service(root("cc", 0, "u1", "sess-x"), "claude-code"),
+        in_service(root("mix", 1, "u1", "sess-x"), "claude-code"),
+        in_service(span("mix", "tool", "root", 1, vec![]), "tools-api"),
+        in_service(root("web", 2, "u2", "sess-y"), "web-app"),
+        root("bare", 3, "u3", "sess-z"),
+    ]
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn traces_sessions_and_users_filter_by_any_span_service() {
+    let read = serve_read_with("service", &service_spans()).await;
+    let (url, http) = stack_on(&read, |_| {}).await;
+
+    let v = list_ok(&http, &url, "/api/traces", &[]).await;
+    let by_id = |id: &str| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["trace_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (
+            by_id("cc")["service"].clone(),
+            by_id("cc")["service_count"].clone()
+        ),
+        (serde_json::json!("claude-code"), serde_json::json!(1))
+    );
+    assert_eq!(by_id("mix")["service_count"], 2);
+    assert_eq!(
+        (
+            by_id("bare")["service"].clone(),
+            by_id("bare")["service_count"].clone()
+        ),
+        (serde_json::Value::Null, serde_json::json!(0))
+    );
+
+    for (svc, want) in [
+        ("claude-code", vec!["cc", "mix"]),
+        ("tools-api", vec!["mix"]),
+        ("web-app", vec!["web"]),
+        ("nope", vec![]),
+    ] {
+        let v = list_ok(&http, &url, "/api/traces", &[("service", svc)]).await;
+        assert_eq!(sorted(strs(&v, "trace_id")), want, "traces service={svc}");
+    }
+
+    let v = list_ok(&http, &url, "/api/sessions", &[]).await;
+    let x = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_id"] == "sess-x")
+        .unwrap();
+    assert_eq!(x["service_count"], 2, "{x}");
+    for (svc, want) in [
+        ("claude-code", vec!["sess-x"]),
+        ("tools-api", vec!["sess-x"]),
+        ("web-app", vec!["sess-y"]),
+        ("nope", vec![]),
+    ] {
+        let v = list_ok(&http, &url, "/api/sessions", &[("service", svc)]).await;
+        assert_eq!(
+            sorted(strs(&v, "session_id")),
+            want,
+            "sessions service={svc}"
+        );
+        if svc == "tools-api" {
+            let r = &v["rows"][0];
+            assert_eq!(
+                (r["traces"].clone(), r["service_count"].clone()),
+                (serde_json::json!(2), serde_json::json!(2)),
+                "a filtered session keeps its other spans"
+            );
+        }
+        let v = list_ok(&http, &url, "/api/users", &[("service", svc)]).await;
+        let users = match svc {
+            "web-app" => vec!["u2"],
+            "nope" => vec![],
+            _ => vec!["u1"],
+        };
+        assert_eq!(sorted(strs(&v, "user_id")), users, "users service={svc}");
+    }
 }
 
 fn long_key_spans() -> Vec<Span> {
@@ -1327,4 +1447,487 @@ async fn a_trace_list_row_with_unpriced_usage_is_a_lower_bound() {
     assert_eq!(t["cost_partial"], true, "{t}");
     assert_eq!(t["cost_estimated"], true, "{t}");
     assert!((t["cost"].as_f64().unwrap() - 2.5e-3).abs() < 1e-12, "{t}");
+}
+
+fn named(mut sp: Span, name: &str) -> Span {
+    sp.name = name.into();
+    sp
+}
+
+fn gen(trace: &str, id: &str, start_s: u64, model: &str, usage: &str) -> Span {
+    let attrs = vec![
+        ("trace.observation.type", s("GENERATION")),
+        ("trace.observation.model.name", s(model)),
+        ("trace.observation.usage_details", s(usage)),
+    ];
+    named(
+        span(trace, id, "root", start_s, attrs),
+        "claude_code.llm_request",
+    )
+}
+
+fn who(user: &str, session: &str) -> Vec<(&'static str, AnyValue)> {
+    vec![("user.id", s(user)), ("session.id", s(session))]
+}
+
+fn with(mut sp: Span, attrs: Vec<(&str, AnyValue)>) -> Span {
+    for (k, v) in attrs {
+        sp.attributes.insert(k.to_string(), v);
+    }
+    sp
+}
+
+/// Claude Code-shaped traces: `claude_code.interaction` roots, written parentless (so `t-<trace_id>`).
+fn view_spans() -> Vec<Span> {
+    let root = |t: &str, start: u64, attrs| {
+        named(span(t, "root", "", start, attrs), "claude_code.interaction")
+    };
+    let tool = |t: &str, id: &str, tool: &str| {
+        let attrs = vec![
+            ("trace.observation.type", s("TOOL")),
+            ("gen_ai.tool.name", s(tool)),
+        ];
+        named(span(t, id, "root", 3, attrs), "claude_code.tool")
+    };
+    let exec = |t: &str, id: &str, parent: &str, level: Option<&str>| {
+        let mut attrs = vec![("trace.observation.type", s("TOOL"))];
+        if let Some(l) = level {
+            attrs.push(("trace.observation.level", s(l)));
+        }
+        named(span(t, id, parent, 4, attrs), "claude_code.tool.execution")
+    };
+    let u = |i: u64, o: u64| format!(r#"{{"input":{i},"output":{o}}}"#);
+    vec![
+        // The root has no user or session; a later child does, so every row inherits it.
+        root("vt-main", 0, vec![]),
+        with(
+            gen(
+                "vt-main",
+                "g1",
+                1,
+                "gpt-4o-mini-2024-07-18",
+                r#"{"input":1000,"output":200,"cache_read.input":50,"cache_write.input":7}"#,
+            ),
+            who("alice", "sess-1"),
+        ),
+        gen(
+            "vt-main",
+            "g2",
+            2,
+            "global.anthropic.claude-fable-5-2",
+            &u(100, 10),
+        ),
+        gen("vt-main", "g3", 2, "claude-fable-5-2-20270101", &u(30, 3)),
+        gen("vt-main", "g4", 2, "mystery-1", &u(5, 5)),
+        with(
+            gen("vt-main", "g5", 2, "gpt-4o", &u(9, 9)),
+            vec![("trace.observation.cost_details", s(r#"{"total":0.25}"#))],
+        ),
+        tool("vt-main", "bash", "Bash"),
+        exec("vt-main", "bash-x", "bash", Some("ERROR")),
+        // A child with no user or session inherits the root's.
+        root("vt-noerr", 0, who("bob", "sess-2")),
+        tool("vt-noerr", "read", "Read"),
+        exec("vt-noerr", "read-x", "read", None),
+        gen("vt-noerr", "g1", 1, "anthropic.claude-opus-5-5", &u(10, 1)),
+        gen("vt-noerr", "g2", 1, "claude-fable-5-2", &u(20, 2)),
+        // No root: the earliest span has no user or session.
+        named(
+            span("vt-noroot", "a", "never-written", 0, vec![]),
+            "claude_code.llm_request",
+        ),
+        with(
+            named(
+                span("vt-noroot", "b", "never-written", 1, vec![]),
+                "claude_code.tool",
+            ),
+            who("carol", "sess-3"),
+        ),
+        // Two roots: the earliest one keys the trace.
+        root("vt-tworoots", 0, who("dave", "sess-4a")),
+        named(
+            span("vt-tworoots", "root2", "", 1, who("dave", "sess-4b")),
+            "claude_code.interaction",
+        ),
+        // Usage that carries a provided cost is never priced, so the turn is not estimated.
+        root("vt-provided", 0, who("fay", "sess-6")),
+        with(
+            gen("vt-provided", "paid", 1, "gpt-4o", &u(70, 7)),
+            vec![("trace.observation.cost_details", s(r#"{"total":0.5}"#))],
+        ),
+        // A subagent's span carries its own session; the trace counts toward the root's.
+        root("vt-twosess", 0, who("erin", "sess-5")),
+        with(
+            gen("vt-twosess", "sub", 1, "gpt-4o", &u(40, 4)),
+            who("erin", "sess-5-sub"),
+        ),
+    ]
+}
+
+async fn sql_rows(read: &ReadClient, sql: &str) -> Vec<serde_json::Map<String, serde_json::Value>> {
+    let batches = read
+        .query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    dashboard::json::rows(&batches)
+}
+
+fn by<'a>(
+    rows: &'a [serde_json::Map<String, serde_json::Value>],
+    keys: &[&str],
+) -> std::collections::BTreeMap<String, &'a serde_json::Map<String, serde_json::Value>> {
+    rows.iter()
+        .map(|r| {
+            let k: Vec<&str> = keys
+                .iter()
+                .map(|c| r[*c].as_str().unwrap_or("<null>"))
+                .collect();
+            (k.join("/"), r)
+        })
+        .collect()
+}
+
+fn close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+        _ => a == b,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_views_answer_cost_and_shape_questions_like_the_dashboard() {
+    let read_url = serve_read_with("views", &view_spans()).await;
+    let read = ReadClient::connect(&read_url).await.unwrap();
+    let (url, http) = stack_on(&read_url, |_| {}).await;
+
+    // HT-4 precondition: roots are stored with a minted parent, never NULL.
+    let raw = sql_rows(
+        &read,
+        "SELECT parent_span_id FROM traces WHERE trace_id = 'vt-main' AND span_id = 'root'",
+    )
+    .await;
+    assert_eq!(raw[0]["parent_span_id"], "t-vt-main");
+    let nulls = sql_rows(
+        &read,
+        "SELECT count(*) AS n FROM traces WHERE parent_span_id IS NULL",
+    )
+    .await;
+    assert_eq!(nulls[0]["n"], 0);
+
+    // llm_calls: typed tokens, and cost equal per span to /api/observations.
+    let calls = sql_rows(&read, "SELECT * FROM llm_calls").await;
+    let calls = by(&calls, &["trace_id", "span_id"]);
+    let g1 = calls["vt-main/g1"];
+    for (c, want) in [
+        ("model", serde_json::json!("gpt-4o-mini-2024-07-18")),
+        ("input_tokens", 1000.0.into()),
+        ("output_tokens", 200.0.into()),
+        ("cache_read_tokens", 50.0.into()),
+        ("cache_write_tokens", 7.0.into()),
+        ("user_id", "alice".into()),
+        ("session_id", "sess-1".into()),
+    ] {
+        assert_eq!(g1[c], want, "{c}: {g1:?}");
+    }
+    assert_eq!(
+        calls["vt-main/g2"]["user_id"], "alice",
+        "inherited from a later child"
+    );
+    assert_eq!(calls["vt-noerr/g1"]["user_id"], "bob");
+    assert_eq!(calls["vt-noerr/g1"]["session_id"], "sess-2");
+    assert_eq!(
+        calls["vt-twosess/sub"]["session_id"], "sess-5-sub",
+        "a row keeps its own session"
+    );
+    // serde_json's default parser can be 1 ulp off, so exactness is checked on the API's text.
+    let (_, obs_text) = list(&http, &url, "/api/observations", &[("type", "GENERATION")]).await;
+    let obs: serde_json::Value = serde_json::from_str(&obs_text).unwrap();
+    let obs_rows: Vec<_> = obs["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+    let obs = by(&obs_rows, &["trace_id", "span_id"]);
+    assert_eq!(
+        obs.keys().collect::<Vec<_>>(),
+        calls.keys().collect::<Vec<_>>()
+    );
+    for (k, o) in &obs {
+        assert!(close(&calls[k]["cost"], &o["cost_total"]), "{k}");
+        let exact = format!("\"cost_total\":{}", calls[k]["cost"]);
+        assert!(obs_text.contains(&exact), "{k}: {exact} not in {obs_text}");
+        assert_eq!(calls[k]["cost_estimated"], o["cost_estimated"], "{k}");
+    }
+    assert_eq!(
+        calls["vt-main/g4"]["cost"],
+        serde_json::Value::Null,
+        "unpriced"
+    );
+    assert_eq!(calls["vt-main/g5"]["cost"], 0.25);
+    assert_eq!(calls["vt-main/g5"]["cost_estimated"], false);
+
+    // turns: interaction-rooted traces only, cost equal per trace to /api/traces.
+    let turns = sql_rows(&read, "SELECT * FROM turns").await;
+    let turns = by(&turns, &["trace_id"]);
+    assert_eq!(
+        turns.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "vt-main",
+            "vt-noerr",
+            "vt-provided",
+            "vt-tworoots",
+            "vt-twosess"
+        ]
+    );
+    assert_eq!(turns["vt-main"]["user_id"], "alice");
+    assert_eq!(turns["vt-tworoots"]["session_id"], "sess-4a");
+    assert_eq!(turns["vt-twosess"]["session_id"], "sess-5");
+    let api = list_ok(&http, &url, "/api/traces", &[]).await;
+    let api_rows: Vec<_> = api["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+    let api = by(&api_rows, &["trace_id"]);
+    for (k, t) in &turns {
+        let a = api[k];
+        assert!(close(&t["cost"], &a["cost_total"]), "{k}: {t:?} vs {a:?}");
+        assert_eq!(t["cost_estimated"], a["cost_estimated"], "{k}");
+        assert_eq!(t["cost_partial"], a["cost_partial"], "{k}");
+    }
+    assert_eq!(
+        turns["vt-main"]["cost_estimated"], true,
+        "provided plus priced"
+    );
+    assert_eq!(turns["vt-main"]["cost_partial"], true, "mystery-1");
+    assert_eq!(turns["vt-provided"]["cost"], 0.5);
+    assert_eq!(turns["vt-provided"]["cost_estimated"], false);
+
+    // tool_calls: an error on the execution child marks its tool failed; no error is false, not NULL.
+    let tools = sql_rows(&read, "SELECT * FROM tool_calls").await;
+    let tools = by(&tools, &["trace_id", "span_id"]);
+    assert_eq!(
+        tools.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["vt-main/bash", "vt-noerr/read"]
+    );
+    assert_eq!(tools["vt-main/bash"]["tool_name"], "Bash");
+    assert_eq!(tools["vt-main/bash"]["failed"], true);
+    assert_eq!(tools["vt-noerr/read"]["failed"], false);
+    assert_eq!(
+        tools["vt-noerr/read"]["user_id"], "bob",
+        "inherited from the root"
+    );
+    assert_eq!(tools["vt-noerr/read"]["session_id"], "sess-2");
+
+    // errors: every ERROR span, with inherited user.
+    let errors = sql_rows(&read, "SELECT * FROM errors").await;
+    let errors = by(&errors, &["trace_id", "span_id"]);
+    assert_eq!(
+        errors.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["vt-main/bash-x"]
+    );
+    assert_eq!(errors["vt-main/bash-x"]["user_id"], "alice");
+
+    // sessions: keyed by the trace's session, over every trace, rooted or not.
+    let sessions = sql_rows(&read, "SELECT * FROM sessions").await;
+    let sessions = by(&sessions, &["session_id"]);
+    assert_eq!(
+        sessions.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["sess-1", "sess-2", "sess-3", "sess-4a", "sess-5", "sess-6"]
+    );
+    assert_eq!(
+        sessions["sess-3"]["user_id"], "carol",
+        "no-root trace, earliest span empty"
+    );
+    assert_eq!(sessions["sess-5"]["traces"], 1);
+    assert!(close(
+        &sessions["sess-1"]["cost"],
+        &turns["vt-main"]["cost"]
+    ));
+
+    // Everything above runs over Iceberg, which a CTE in a view body would break; EXPLAIN too.
+    for v in ["llm_calls", "tool_calls", "errors", "sessions", "turns"] {
+        read.query(&format!("EXPLAIN SELECT * FROM {v}"))
+            .await
+            .unwrap_or_else(|e| panic!("{v}: {e:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_use_the_loaded_price_list_and_explain_survives_a_slash_in_a_pattern() {
+    let dir = tempdir("views-prices");
+    let path = dir.join("prices.toml");
+    std::fs::write(
+        &path,
+        "version = \"t\"\n[[model]]\nmatch = \"acme/model*\"\ninput_per_token = 2.0\noutput_per_token = 3.0\n",
+    )
+    .unwrap();
+    let prices = Prices::load(Some(&path)).unwrap();
+    let spans = [
+        named(span("vp", "root", "", 0, vec![]), "claude_code.interaction"),
+        gen("vp", "g", 1, "ACME/model-7", r#"{"input":10,"output":1}"#),
+        gen("vp", "d", 1, "gpt-4o", r#"{"input":10,"output":1}"#),
+    ];
+    let read_url = serve_read_priced("views-prices", &[&spans], prices).await;
+    let read = ReadClient::connect(&read_url).await.unwrap();
+    let calls = sql_rows(
+        &read,
+        "SELECT span_id, cost FROM llm_calls ORDER BY span_id",
+    )
+    .await;
+    assert_eq!(
+        calls[0]["cost"],
+        serde_json::Value::Null,
+        "the embedded list is replaced"
+    );
+    assert_eq!(calls[1]["cost"], 23.0);
+    for v in ["llm_calls", "turns", "sessions"] {
+        // A plan need not print the price arms; redact's own test covers a slash in one.
+        read.query(&format!("EXPLAIN SELECT * FROM {v}"))
+            .await
+            .unwrap_or_else(|e| panic!("{v}: {e:?}"));
+    }
+}
+
+fn lineage_span(event: serde_json::Value) -> Span {
+    spurdb::writer::lineage::to_span(&event)
+        .unwrap()
+        .expect("an agent's event")
+}
+
+fn lineage_events() -> Vec<Span> {
+    let fixture = |name: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/fixtures/openlineage/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let first = fixture("spark_iceberg_append_complete");
+    let mut second = first.clone();
+    second["run"]["runId"] = "01a29cf9-e000-7000-8000-000000000002".into();
+    second["eventTime"] = "2026-12-22T08:59:12.000Z".into();
+    second["outputs"][0]["facets"]["version"]["datasetVersion"] = "5214825384741882794".into();
+    let mut running = first.clone();
+    running["eventType"] = "RUNNING".into();
+    running["outputs"][0]["facets"]
+        .as_object_mut()
+        .unwrap()
+        .remove("version");
+    // Not lineage JSON: must not break the views for every other row.
+    let mut junk = Span {
+        trace_id: "0807b9ea03f0e4d8c54908749c9350b8".into(),
+        span_id: "eeeeeeeeeeeeeeee".into(),
+        parent_span_id: "1d3bb9877134f5cc".into(),
+        scope_name: Some("openlineage".into()),
+        ..Span::default()
+    };
+    for (k, v) in [
+        ("openlineage.event_type", "COMPLETE"),
+        ("trace.observation.output", "{not json"),
+    ] {
+        junk.attributes.insert(k.into(), AnyValue::Str(v.into()));
+    }
+    let mut object = junk.clone();
+    object.span_id = "ffffffffffffffff".into();
+    object.attributes.insert(
+        "trace.observation.output".into(),
+        AnyValue::Str("{}".into()),
+    );
+    let mut other = first.clone();
+    other["run"]["facets"]["parent"]["root"]["run"]["runId"] =
+        "9f36cbb0-9e1e-0d3d-c63e-363a6c9a5f1e".into();
+    other["run"]["runId"] = "01a29cf9-e000-7000-8000-000000000003".into();
+    other["outputs"][0]["facets"]["symlinks"]["identifiers"][0]["name"] = "db.returns".into();
+    other["outputs"][0]["facets"]["version"]["datasetVersion"] = "77".into();
+    let mut spans: Vec<Span> = [fixture("spark_app_start"), first, second, running, other]
+        .into_iter()
+        .map(lineage_span)
+        .collect();
+    spans.extend([junk, object]);
+    spans
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_writes_name_each_commit_an_agent_made_and_how_to_revert_them() {
+    const T: &str = "0807b9ea03f0e4d8c54908749c9350b8";
+    const OTHER: &str = "9f36cbb09e1e0d3dc63e363a6c9a5f1e";
+    let mut spans = vec![
+        with(
+            named(
+                span(T, "aaaaaaaaaaaaaaaa", "", 0, vec![]),
+                "claude_code.interaction",
+            ),
+            who("lin", "s-42"),
+        ),
+        span(T, "1d3bb9877134f5cc", "aaaaaaaaaaaaaaaa", 1, vec![]),
+        with(
+            named(
+                span(OTHER, "bbbbbbbbbbbbbbbb", "", 0, vec![]),
+                "claude_code.interaction",
+            ),
+            who("kim", "s-7"),
+        ),
+    ];
+    spans.extend(lineage_events());
+    let read = ReadClient::connect(&serve_read_with("agent-writes", &spans).await)
+        .await
+        .unwrap();
+
+    let writes = sql_rows(
+        &read,
+        "SELECT * FROM agent_writes ORDER BY committed_at, trace_id",
+    )
+    .await;
+    let got: Vec<_> = writes
+        .iter()
+        .map(|r| {
+            (
+                r["trace_id"].as_str().unwrap(),
+                r["session_id"].as_str().unwrap(),
+                r["table_name"].as_str().unwrap(),
+                r["reported_snapshot_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // RUNNING and START carry no committed snapshot, so they are not writes.
+    assert_eq!(
+        got,
+        vec![
+            (T, "s-42", "db.orders", "3003766085535232901"),
+            (OTHER, "s-7", "db.returns", "77"),
+            (T, "s-42", "db.orders", "5214825384741882794"),
+        ]
+    );
+    let w = &writes[0];
+    assert_eq!(w["user_id"], "lin");
+    assert_eq!(w["tool_span_id"], "1d3bb9877134f5cc");
+    assert_eq!(w["catalog"], "lake");
+    assert_eq!(w["rows"], 1);
+    assert_eq!(w["job"], "v_spark_iceberg_py.append_data.lake_db_orders");
+
+    let plan = sql_rows(
+        &read,
+        &format!("SELECT * FROM agent_write_reverts WHERE trace_id = '{T}'"),
+    )
+    .await;
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0]["catalog"], "lake");
+    assert_eq!(plan[0]["table_name"], "db.orders");
+    assert_eq!(
+        plan[0]["reported_snapshot_ids"],
+        serde_json::json!(["3003766085535232901", "5214825384741882794"])
+    );
+    assert_eq!(plan[0]["session_id"], "s-42");
+    assert_eq!(
+        plan[0]["spark_app_ids"],
+        serde_json::json!(["local-1797929943902"])
+    );
+    assert!(plan[0]["agent_started_at"]
+        .as_str()
+        .unwrap()
+        .starts_with("2026-12-22"));
 }
