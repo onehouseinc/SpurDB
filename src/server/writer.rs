@@ -214,6 +214,8 @@ impl Writer {
             state,
             writer,
             config,
+            #[cfg(feature = "hudi")]
+            hudi,
         } = self;
         // One stop flag for both listeners: the external signal, or whichever ends first.
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -277,7 +279,7 @@ impl Writer {
             }
         }
         #[cfg(feature = "hudi")]
-        if let Some(hudi) = &self.hudi {
+        if let Some(hudi) = &hudi {
             if let Err(error) = hudi.commit_pending().await {
                 tracing::warn!(%error, "hudi instant left pending at exit; the next start completes it");
             }
