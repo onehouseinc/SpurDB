@@ -19,6 +19,8 @@ pub struct Writer {
     state: AppState,
     writer: crate::writer::workers::Workers,
     config: Config,
+    #[cfg(feature = "hudi")]
+    hudi: Option<Arc<crate::writer::hudi::HudiWriter>>,
 }
 
 /// Resolves the configured address once, so the listener is bound before serving starts.
@@ -66,11 +68,14 @@ pub async fn prepare(
     let uploads = Arc::new(crate::writer::upload_limiter::UploadLimiter::new(
         config.sink.max_in_flight_file_uploads,
     )?);
+    let hudi = hudi_writer(&config).await?;
     let workers = if let Some(ice) = &config.sink.iceberg {
         let writer = crate::writer::iceberg::IcebergWriter::from_config(ice)
             .await?
             .with_upload_limiter(uploads);
         crate::writer::workers::Workers::with_table_writer(Arc::new(writer), worker_config)?
+    } else if let Some(writer) = hudi.as_ref().map(Hudi::table_writer) {
+        crate::writer::workers::Workers::with_table_writer(writer, worker_config)?
     } else {
         let table = &config.sink.table;
         // Rooted one level above the table directory, which the Parquet writer adds.
@@ -147,7 +152,41 @@ pub async fn prepare(
         state,
         writer,
         config,
+        #[cfg(feature = "hudi")]
+        hudi: hudi.map(|hudi| hudi.0),
     })
+}
+
+/// The Hudi writer, kept concrete so shutdown can complete its open instant.
+#[cfg(feature = "hudi")]
+struct Hudi(Arc<crate::writer::hudi::HudiWriter>);
+#[cfg(not(feature = "hudi"))]
+enum Hudi {}
+
+impl Hudi {
+    fn table_writer(&self) -> Arc<dyn crate::writer::table_writer::TableWriter> {
+        #[cfg(feature = "hudi")]
+        return self.0.clone();
+        #[cfg(not(feature = "hudi"))]
+        match *self {}
+    }
+}
+
+#[cfg_attr(not(feature = "hudi"), allow(unused_variables))]
+async fn hudi_writer(config: &Config) -> super::Result<Option<Hudi>> {
+    #[cfg(feature = "hudi")]
+    if config.sink.table.format == crate::common::config::TableFormat::Hudi {
+        let sink = &config.sink;
+        let writer = crate::writer::hudi::HudiWriter::open(
+            &sink.table,
+            sink.schema_version,
+            sink.compression,
+            sink.hudi_commit_interval,
+        )
+        .await?;
+        return Ok(Some(Hudi(Arc::new(writer))));
+    }
+    Ok(None)
 }
 
 fn boxed(
@@ -175,6 +214,8 @@ impl Writer {
             state,
             writer,
             config,
+            #[cfg(feature = "hudi")]
+            hudi,
         } = self;
         // One stop flag for both listeners: the external signal, or whichever ends first.
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -235,6 +276,12 @@ impl Writer {
                     commits = pending,
                     "background commits still running at exit; marker recovery adopts their files"
                 );
+            }
+        }
+        #[cfg(feature = "hudi")]
+        if let Some(hudi) = &hudi {
+            if let Err(error) = hudi.commit_pending().await {
+                tracing::warn!(%error, "hudi instant left pending at exit; the next start completes it");
             }
         }
         let records = drained?;
