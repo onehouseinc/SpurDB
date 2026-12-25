@@ -129,21 +129,28 @@ fn load_sample_traces(flags: &[String]) -> Result<Command> {
         "1".to_string(),
     );
     let mut rest = flags.iter();
-    while let Some(flag) = rest.next() {
-        let slot = match flag.as_str() {
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let slot = match flag {
             "--num-traces" => &mut num_traces,
             "--url" => &mut url,
             "--seed" => &mut seed,
             _ => {
                 return Err(
-                    format!("unknown load-sample-traces flag {flag}; use spurdb --help").into(),
+                    format!("unknown load-sample-traces flag {arg}; use spurdb --help").into(),
                 )
             }
         };
-        *slot = rest
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value"))?
-            .clone();
+        *slot = match inline {
+            Some(value) => value,
+            None => rest
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value"))?
+                .clone(),
+        };
     }
     let num_traces = num_traces
         .parse::<usize>()
@@ -457,6 +464,53 @@ mod tests {
             );
         }
         assert!(parse(&["load-sample-traces", "--num-traces", "10000"]).is_ok());
+    }
+
+    #[test]
+    fn load_sample_traces_accepts_inline_flag_values() {
+        assert_eq!(
+            parse(&[
+                "load-sample-traces",
+                "--seed=2",
+                "--url=http://h:1/path?a=b",
+                "--num-traces=13",
+            ])
+            .unwrap(),
+            Command::LoadSampleTraces {
+                num_traces: 13,
+                url: "http://h:1/path?a=b".into(),
+                seed: "2".into(),
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "load-sample-traces",
+                "--seed",
+                "2",
+                "--url=http://h:1",
+                "--num-traces",
+                "13",
+            ])
+            .unwrap(),
+            Command::LoadSampleTraces {
+                num_traces: 13,
+                url: "http://h:1".into(),
+                seed: "2".into(),
+            }
+        );
+        assert!(parse(&["load-sample-traces", "--num-traces=10000"]).is_ok());
+        for args in [
+            &["load-sample-traces", "--url"][..],
+            &["load-sample-traces", "--seed"],
+            &["load-sample-traces", "--num-traces"],
+            &["load-sample-traces", "--num-traces="],
+            &["load-sample-traces", "--num-traces=0"],
+            &["load-sample-traces", "--num-traces=10001"],
+            &["load-sample-traces", "--num-traces=ten"],
+            &["load-sample-traces", "--port=1"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
