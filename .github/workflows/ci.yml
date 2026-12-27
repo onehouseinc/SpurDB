@@ -206,6 +206,10 @@ jobs:
       - name: cargo test (read path)
         run: cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib server && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_service && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_snapshot_tests && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --test read_path --test dashboard --test server
 
+      # The binary on a Hudi table; no other step runs the engine, the UI and Hudi together.
+      - name: cargo test (server with hudi)
+        run: cargo test --no-default-features --features duckdb-engine,dashboard,grpc,hudi --test hudi_server
+
   # Every dependency is public: a clone with no GitHub credentials must fetch it.
   # Fetching is the proof; the other jobs compile every target.
   no-secrets-build:

@@ -3,24 +3,27 @@
 
 //! Apache Hudi table writer. Each flush is written by a hudi-rs staged `CreateHandle` into the
 //! open instant and acked once its file and write status are durable; [`StagedCommits`] commits
-//! the instant through [`HudiTransactions`] on an interval and recovers instants left open.
+//! the instant through hudi-rs on an interval and recovers instants left open.
 
 use crate::common::config::{Compression, TableLocation};
 use crate::common::error::SinkError;
 use crate::common::schema::{SchemaVersion, VERSION_METADATA_KEY};
 use crate::writer::hudi::arrow_bridge;
-use crate::writer::hudi::staging::{hudi, HudiTable, StagedCommits, StatusLog};
-use crate::writer::hudi::transaction::HudiTransactions;
+use crate::writer::hudi::staging::{
+    hudi, HudiTable, Lease, Orphaned, StagedCommits, StatusLog, LEASE,
+};
 use crate::writer::object_storage::{parse_target_with, url_options};
 use crate::writer::table_writer::{EncodeInput, EncodedFile, TableWriter};
-use arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray, StructArray};
-use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use arrow::array::StringArray;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
-use hudi_core::table::Table;
+use hudi_core::config::HudiConfigs;
+use hudi_core::file_group::reader::FileGroupReader;
+use hudi_core::table::builder::TableBuilder;
+use hudi_core::table::{ReadOptions, Table};
 use hudi_core::write::CreateHandle;
 use object_store::{ObjectStore, ObjectStoreExt};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,8 +40,10 @@ pub struct HudiBatches {
 
 pub struct HudiWriter {
     schema: SchemaRef,
+    /// The handles' data schema with `_hoodie_record_key` first.
+    keyed: arrow59::datatypes::SchemaRef,
     base_uri: String,
-    options: HashMap<String, String>,
+    configs: HudiConfigs,
     /// One store for every write handle, so a flush builds no client of its own.
     store: Arc<dyn hudi_core::object_store::ObjectStore>,
     commits: StagedCommits,
@@ -47,46 +52,42 @@ pub struct HudiWriter {
     pub stop_before_record: std::sync::atomic::AtomicBool,
 }
 
-fn entry_fields() -> Fields {
-    vec![
-        Field::new("key", DataType::Utf8, false),
-        Field::new("value", DataType::Utf8, true),
-    ]
-    .into()
+/// The table's store as each `object_store` version sees it.
+pub struct Stores {
+    pub hudi: Arc<dyn hudi_core::object_store::ObjectStore>,
+    pub own: Arc<dyn ObjectStore>,
 }
 
-fn entries_field() -> Arc<Field> {
-    Arc::new(Field::new("item", DataType::Struct(entry_fields()), false))
+/// Refuses a table that stores this writer's maps as another type: hudi-rs commits both, and
+/// then no reader can read the table.
+async fn check_maps(table: &Table, schema: &arrow59::datatypes::Schema) -> Result<(), SinkError> {
+    use arrow59::datatypes::DataType::Map;
+    if table.get_timeline().completed_commits.is_empty() {
+        return Ok(());
+    }
+    let stored = table.get_schema().await.map_err(hudi("schema"))?;
+    for field in schema.fields() {
+        let Ok(found) = stored.field_with_name(field.name()) else {
+            continue;
+        };
+        if matches!(field.data_type(), Map(..)) != matches!(found.data_type(), Map(..)) {
+            return Err(SinkError::Storage(format!(
+                "hudi table: column {} is {} in the table, and this writer writes {}; it cannot \
+                 write to this table",
+                field.name(),
+                found.data_type(),
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
-/// hudi-rs rejects Arrow maps on write, so a map is stored as its entries, the same layout.
-fn map_as_entries(column: &ArrayRef) -> Result<ArrayRef, arrow::error::ArrowError> {
-    let map = column.as_map();
-    let entries = StructArray::try_new(entry_fields(), map.entries().columns().to_vec(), None)?;
-    let list = ListArray::try_new(
-        entries_field(),
-        map.offsets().clone(),
-        Arc::new(entries),
-        map.nulls().cloned(),
-    )?;
-    Ok(Arc::new(list))
-}
-
-/// Trace columns with maps as entry lists, then the partition column.
+/// Trace columns, then the partition column.
 pub fn table_schema(version: SchemaVersion) -> SchemaRef {
-    let mut fields: Vec<Arc<Field>> = crate::common::schema::arrow_schema(version)
+    let mut fields = crate::common::schema::arrow_schema(version)
         .fields()
-        .iter()
-        .map(|field| match field.data_type() {
-            DataType::Map(..) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(DataType::List(entries_field())),
-            ),
-            _ => field.clone(),
-        })
-        .collect();
+        .to_vec();
     fields.push(Arc::new(Field::new(
         crate::writer::partition::COLUMN,
         DataType::Utf8,
@@ -125,6 +126,12 @@ fn full_option_name(scheme: &str, key: &str) -> String {
     full.unwrap_or(key)
 }
 
+/// The file id for a copy of a data file: Hudi ids end in a sequence number.
+fn copy_id(name: &str) -> Option<String> {
+    let (id, number) = name.split('_').next()?.rsplit_once('-')?;
+    Some(format!("{id}-{}", number.parse::<u32>().ok()? + 1))
+}
+
 impl HudiWriter {
     pub async fn open(
         location: &TableLocation,
@@ -132,38 +139,192 @@ impl HudiWriter {
         compression: Compression,
         commit_interval: Duration,
     ) -> Result<Self, SinkError> {
-        let (table, storage_options) =
-            Self::open_table(location, schema_version, compression).await?;
+        Self::open_leased(
+            location,
+            schema_version,
+            compression,
+            commit_interval,
+            LEASE,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::open`] with a shorter lease, through stores that inject faults.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn open_with(
+        location: &TableLocation,
+        compression: Compression,
+        commit_interval: Duration,
+        lease: Lease,
+        stores: Option<Stores>,
+    ) -> Result<Self, SinkError> {
+        Self::open_leased(
+            location,
+            SchemaVersion::V1,
+            compression,
+            commit_interval,
+            lease,
+            stores,
+        )
+        .await
+    }
+
+    async fn open_leased(
+        location: &TableLocation,
+        schema_version: SchemaVersion,
+        compression: Compression,
+        commit_interval: Duration,
+        lease: Lease,
+        stores: Option<Stores>,
+    ) -> Result<Self, SinkError> {
+        let (table, storage_options) = Self::open_table(
+            location,
+            schema_version,
+            compression,
+            lease,
+            stores.as_ref(),
+        )
+        .await?;
         let base_uri = location.path();
         let schema = table_schema(schema_version);
         let hudi_schema = arrow_bridge::to_hudi(RecordBatch::new_empty(schema.clone()))
             .map_err(SinkError::Storage)?
             .schema();
+        check_maps(&table, &hudi_schema).await?;
         // With the environment's AWS_/GOOGLE_/AZURE_ settings, as hudi-rs resolves them.
         let hudi_storage = table.storage_options();
         let url = url::Url::parse(&base_uri)
             .map_err(|e| SinkError::Storage(format!("hudi table {base_uri}: url: {e}")))?;
         let (handle_store, _) = hudi_core::object_store::parse_url_opts(&url, &hudi_storage)
             .map_err(|e| SinkError::Storage(format!("hudi table {base_uri}: store: {e}")))?;
-        let transactions =
-            HudiTransactions::new(&base_uri, hudi_storage).map_err(hudi("storage"))?;
-        // SpurDB's checkpoint of acked files' statuses, inside .hoodie where readers ignore it.
         let (store, root) = parse_target_with(&base_uri, storage_options.clone())?;
-        let log = StatusLog::new(store, root.join(".hoodie").join(".spurdb-staged"));
-        let table_transactions = HudiTable {
-            transactions,
-            schema: hudi_schema,
+        let (handle_store, store) = match stores {
+            Some(stores) => (stores.hudi, stores.own),
+            None => (Arc::from(handle_store), store),
         };
-        let commits = StagedCommits::start(table_transactions, log, commit_interval).await?;
-        Ok(Self {
+        let log = StatusLog::new(store.clone(), root.clone().join(".hoodie"));
+        let mut keyed = vec![Arc::new(arrow59::datatypes::Field::new(
+            "_hoodie_record_key",
+            arrow59::datatypes::DataType::Utf8,
+            false,
+        ))];
+        keyed.extend(hudi_schema.fields().iter().cloned());
+        let configs = HudiConfigs::new(table.hudi_options());
+        let (commits, orphaned) = StagedCommits::start(
+            HudiTable::new(table, hudi_schema),
+            log,
+            commit_interval,
+            lease,
+        )
+        .await?;
+        let writer = Self {
             schema,
+            keyed: Arc::new(arrow59::datatypes::Schema::new(keyed)),
             base_uri,
-            options: table.hudi_options(),
-            store: Arc::from(handle_store),
+            configs,
+            store: handle_store,
             commits,
             #[cfg(any(test, feature = "test-util"))]
             stop_before_record: Default::default(),
-        })
+        };
+        for instant in orphaned {
+            writer.restore(instant, store.as_ref(), &root).await?;
+        }
+        Ok(writer)
+    }
+
+    /// Commits acked rows that no commit names again, from the files they are in. Readers may
+    /// count the old files too, so those go before the statuses that lead a restart to them.
+    async fn restore(
+        &self,
+        instant: Orphaned,
+        store: &dyn ObjectStore,
+        root: &object_store::path::Path,
+    ) -> Result<(), SinkError> {
+        let Orphaned {
+            transaction,
+            statuses,
+        } = instant;
+        let mut restored = Vec::new();
+        let mut files = 0;
+        let mut deleted = 0;
+        for status in &statuses {
+            let stat = status.stat();
+            let (Some(path), Some(partition)) = (&stat.path, &stat.partition_path) else {
+                continue;
+            };
+            let object = path
+                .split('/')
+                .fold(root.clone(), |dir, part| dir.join(part));
+            let failed = |e| SinkError::Storage(format!("hudi restore {path}: {e}"));
+            // Named after the original, so a restart finds the copy if this restore is cut short:
+            // by then it is committed, or deleted.
+            let name = object.filename().unwrap_or_default().to_string();
+            let copy = copy_id(&name)
+                .ok_or_else(|| SinkError::Storage(format!("hudi restore {path}: its file id")))?;
+            let listed = store
+                .list_with_delimiter(Some(&root.clone().join(partition.as_str())))
+                .await
+                .map_err(failed)?;
+            let mut names = listed.objects.iter().filter_map(|o| o.location.filename());
+            let copied = names
+                .clone()
+                .any(|n| n.split('_').next() == Some(copy.as_str()));
+            let exists = names.any(|n| n == name);
+            files += 1;
+            if !copied {
+                if !exists {
+                    deleted += 1;
+                    continue;
+                }
+                let file = HudiBatches {
+                    partition: partition.clone(),
+                    batches: vec![self.read_file(path).await?],
+                };
+                self.write_file(file, copy).await?;
+            }
+            if exists {
+                restored.push(object);
+            }
+        }
+        self.commit_pending().await?;
+        for object in &restored {
+            if let Err(error) = store.delete(object).await {
+                tracing::warn!(%error, %object, "a restored hudi file remains; its spans may be read twice");
+            }
+        }
+        self.commits.clear(&transaction).await?;
+        if deleted > 0 {
+            tracing::error!(instant = %transaction, files = deleted, "another writer deleted files of acked spans, which are lost");
+        }
+        tracing::warn!(instant = %transaction, files = files - deleted, "another writer rolled back or completed an instant without all its acked spans; they are committed again");
+        Ok(())
+    }
+
+    /// A data file's rows with the columns a write handle takes.
+    async fn read_file(&self, path: &str) -> Result<HudiBatch, SinkError> {
+        let encode = |error: &dyn std::fmt::Display| SinkError::Encode(error.to_string());
+        let read = FileGroupReader::builder(&self.base_uri)
+            .with_resolved_options(self.configs.as_options())
+            .with_object_store(self.store.clone())
+            .build()
+            .map_err(hudi("file reader"))?
+            .read_file_slice_from_paths(path, Vec::<String>::new(), &ReadOptions::new())
+            .await
+            .map_err(hudi("read"))?;
+        let columns = self
+            .keyed
+            .fields()
+            .iter()
+            .map(|field| {
+                let column = read
+                    .column_by_name(field.name())
+                    .ok_or_else(|| encode(&format!("{path} has no column {}", field.name())))?;
+                arrow59::compute::cast(column, field.data_type()).map_err(|e| encode(&e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        HudiBatch::try_new(self.keyed.clone(), columns).map_err(|e| encode(&e))
     }
 
     /// Opens the table at the location, creating it when it has no `hoodie.properties`.
@@ -171,6 +332,8 @@ impl HudiWriter {
         location: &TableLocation,
         schema_version: SchemaVersion,
         compression: Compression,
+        lease: Lease,
+        stores: Option<&Stores>,
     ) -> Result<(Table, Vec<(String, String)>), SinkError> {
         let base_uri = location.path();
         let url = location.url();
@@ -217,13 +380,19 @@ impl HudiWriter {
             }
             Err(e) => return Err(failed("checking for hoodie.properties", &e)),
         }
-        let options = storage_options.clone().into_iter().chain([(
-            "hoodie.parquet.compression.codec".to_string(),
-            codec(compression).to_string(),
-        )]);
-        let table = Table::new_with_options(&base_uri, options)
-            .await
-            .map_err(|e| failed("open", &e))?;
+        let options = storage_options
+            .clone()
+            .into_iter()
+            .chain(lease.options())
+            .chain([(
+                "hoodie.parquet.compression.codec".to_string(),
+                codec(compression).to_string(),
+            )]);
+        let mut builder = TableBuilder::from_base_uri(&base_uri).with_options(options);
+        if let Some(stores) = stores {
+            builder = builder.with_object_store(stores.hudi.clone());
+        }
+        let table = builder.build().await.map_err(|e| failed("open", &e))?;
         let stored = table.hudi_options().remove(VERSION_METADATA_KEY);
         if stored.as_deref() != Some(schema_version.as_str()) {
             return Err(SinkError::Storage(format!(
@@ -234,10 +403,10 @@ impl HudiWriter {
         }
         if table.is_metadata_table_enabled() {
             return Err(SinkError::Storage(format!(
-                "hudi table {base_uri}: the metadata table is enabled, and this writer does not \
-                 update it, so readers that use it would miss the spans it commits; run Java or \
-                 Spark table services with hoodie.metadata.enable=false, or disable or delete the \
-                 metadata table"
+                "hudi table {base_uri}: the metadata table is enabled, and this writer keeps an \
+                 instant open at all times, which holds back metadata table compaction; run Java \
+                 or Spark table services with hoodie.metadata.enable=false, or disable or delete \
+                 the metadata table"
             )));
         }
         tracing::info!(table = %base_uri, "hudi table opened; it supports this one writer only");
@@ -249,6 +418,44 @@ impl HudiWriter {
         self.commits.commit_pending().await
     }
 
+    /// Commits everything acked and leaves no instant open. Later flushes are refused.
+    pub async fn close(&self) -> Result<(), SinkError> {
+        self.commits.close().await
+    }
+
+    /// Marker, data file, then the recovery record: the flush is acked only once both the file
+    /// and its record are durable.
+    async fn write_file(&self, file: HudiBatches, file_id: String) -> Result<(), SinkError> {
+        let stage = self.commits.stage()?;
+        let instant = stage.transaction().to_string();
+        let mut handle = CreateHandle::builder(&self.base_uri)
+            .with_resolved_options(self.configs.as_options())
+            .with_object_store(self.store.clone())
+            .with_data_schema(self.commits.table().schema.clone())
+            .with_instant_time(&instant)
+            .with_partition_path(&file.partition)
+            .with_file_id(&file_id)
+            .with_write_token("0-0-0")
+            .with_task_partition_id(0)
+            .build()
+            .map_err(hudi("write handle"))?;
+        handle.create_marker().await.map_err(hudi("marker"))?;
+        for batch in &file.batches {
+            handle.write(batch).await.map_err(hudi("write"))?;
+        }
+        let status = handle.close().await.map_err(hudi("close"))?;
+        #[cfg(any(test, feature = "test-util"))]
+        if self
+            .stop_before_record
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(SinkError::Flush(
+                "stopped before the status was recorded".into(),
+            ));
+        }
+        self.commits.staged(stage, &file_id, status).await
+    }
+
     /// The committed rows, read back through hudi-rs.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn read_all(&self) -> Result<Vec<RecordBatch>, SinkError> {
@@ -256,7 +463,7 @@ impl HudiWriter {
         Table::new(&self.base_uri)
             .await
             .map_err(read)?
-            .read(&hudi_core::table::ReadOptions::new())
+            .read(&ReadOptions::new())
             .await
             .map_err(read)?
             .into_iter()
@@ -276,39 +483,6 @@ impl HudiWriter {
     }
 }
 
-/// `trace_id:<id>,span_id:<id>`, as hudi-rs's complex key generator renders the record key.
-fn record_keys(batch: &RecordBatch) -> Result<StringArray, SinkError> {
-    let encode = |error: &dyn std::fmt::Display| SinkError::Encode(error.to_string());
-    let columns = RECORD_KEY_FIELDS
-        .iter()
-        .map(|name| {
-            let column = batch
-                .column_by_name(name)
-                .ok_or_else(|| encode(&format!("missing record key column {name}")))?;
-            arrow::compute::cast(column, &DataType::Utf8).map_err(|e| encode(&e))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let columns: Vec<&StringArray> = columns.iter().map(|c| c.as_string::<i32>()).collect();
-    let rows = batch.num_rows();
-    let bytes = columns.iter().map(|c| c.values().len()).sum::<usize>() + rows * 24;
-    // Written in place: a format! and a join per row cost more than the rest of the key.
-    let mut keys = arrow::array::StringBuilder::with_capacity(rows, bytes);
-    for row in 0..rows {
-        for (i, (name, values)) in RECORD_KEY_FIELDS.iter().zip(&columns).enumerate() {
-            let value = match values.is_valid(row).then(|| values.value(row)) {
-                None => "__null__",
-                Some("") => "__empty__",
-                Some(value) => value,
-            };
-            for piece in [if i > 0 { "," } else { "" }, name, ":", value] {
-                std::fmt::Write::write_str(&mut keys, piece).map_err(|e| encode(&e))?;
-            }
-        }
-        keys.append_value("");
-    }
-    Ok(keys.finish())
-}
-
 #[async_trait::async_trait]
 impl TableWriter for HudiWriter {
     fn encode(&self, input: EncodeInput<'_>) -> Result<EncodedFile, SinkError> {
@@ -317,30 +491,23 @@ impl TableWriter for HudiWriter {
         crate::common::schema::validate_batches(input.batches, input.schema_version)
             .map_err(|e| encode(&e))?;
         let day = crate::writer::partition::value(input.day);
-        let mut fields = vec![Arc::new(Field::new(
-            "_hoodie_record_key",
-            DataType::Utf8,
-            false,
-        ))];
-        fields.extend(self.schema.fields().iter().cloned());
-        let keyed = Arc::new(Schema::new(fields));
         let batches = input
             .batches
             .iter()
             .map(|batch| {
-                let mut columns = vec![Arc::new(record_keys(batch)?) as ArrayRef];
-                for column in batch.columns() {
-                    columns.push(match column.data_type() {
-                        DataType::Map(..) => map_as_entries(column).map_err(|e| encode(&e))?,
-                        _ => column.clone(),
-                    });
-                }
+                let mut columns = batch.columns().to_vec();
                 columns.push(Arc::new(StringArray::from(vec![
                     day.as_str();
                     batch.num_rows()
                 ])));
-                let batch = RecordBatch::try_new(keyed.clone(), columns).map_err(|e| encode(&e))?;
-                arrow_bridge::to_hudi(batch).map_err(SinkError::Encode)
+                let batch =
+                    RecordBatch::try_new(self.schema.clone(), columns).map_err(|e| encode(&e))?;
+                let batch = arrow_bridge::to_hudi(batch).map_err(SinkError::Encode)?;
+                let keys = hudi_core::keygen::record_key_column(&self.configs, &batch)
+                    .map_err(|e| encode(&e))?;
+                let mut columns = vec![Arc::new(keys) as arrow59::array::ArrayRef];
+                columns.extend(batch.columns().iter().cloned());
+                HudiBatch::try_new(self.keyed.clone(), columns).map_err(|e| encode(&e))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(EncodedFile::Hudi(HudiBatches {
@@ -349,53 +516,18 @@ impl TableWriter for HudiWriter {
         }))
     }
 
-    /// Marker, partition metafile, data file, then the recovery record: the flush is acked only
-    /// once both the file and its record are durable.
     async fn persist(&self, file: EncodedFile) -> Result<(), SinkError> {
         let EncodedFile::Hudi(file) = file else {
             return Err(SinkError::Storage(
                 "file belongs to another table writer".into(),
             ));
         };
-        let stage = self.commits.stage()?;
-        let instant = stage.transaction().to_string();
         let file_id = format!("{}-0", uuid::Uuid::new_v4());
-        let mut handle = CreateHandle::builder(&self.base_uri)
-            .with_resolved_options(self.options.clone())
-            .with_object_store(self.store.clone())
-            .with_data_schema(self.commits.table().schema.clone())
-            .with_instant_time(&instant)
-            .with_partition_path(&file.partition)
-            .with_file_id(&file_id)
-            .with_write_token("0-0-0")
-            .with_task_partition_id(0)
-            .build()
-            .map_err(hudi("write handle"))?;
-        let transactions = &self.commits.table().transactions;
-        transactions
-            .create_marker(&instant, handle.path())
-            .await
-            .map_err(hudi("marker"))?;
-        transactions
-            .ensure_partition_metadata(&file.partition, &instant)
-            .await
-            .map_err(hudi("partition metadata"))?;
-        for batch in &file.batches {
-            handle.write(batch).await.map_err(hudi("write"))?;
-        }
-        let status = handle.close().await.map_err(hudi("close"))?;
-        #[cfg(any(test, feature = "test-util"))]
-        if self
-            .stop_before_record
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(SinkError::Flush(
-                "stopped before the status was recorded".into(),
-            ));
-        }
-        self.commits
-            .staged(stage, &file_id, status.stat().clone())
-            .await
+        self.write_file(file, file_id).await
+    }
+
+    fn stopped(&self) -> Option<String> {
+        self.commits.stopped()
     }
 }
 
@@ -403,9 +535,6 @@ impl TableWriter for HudiWriter {
 mod tests {
     use super::*;
     use crate::common::config::{TableFormat, TableType};
-    use crate::writer::arrow_batch::ColumnWriter;
-    use crate::writer::otlp::Span;
-    use crate::writer::sink::RowOut;
 
     const V1: SchemaVersion = SchemaVersion::V1;
 
@@ -450,81 +579,26 @@ mod tests {
         }
     }
 
-    fn batch(span_id: &str) -> RecordBatch {
-        let span = Span {
-            trace_id: "trace".into(),
-            span_id: span_id.into(),
-            name: "call".into(),
-            start_time_unix_nano: 1_770_757_802_596_000_000,
-            ..Default::default()
-        };
-        let mut columns = ColumnWriter::new(V1);
-        assert!(columns.claim_key_parts(&span.trace_id, &span.span_id, 1000));
-        crate::writer::convert::convert_into(&span, 1000, &mut columns);
-        columns.set_i64(crate::common::schema::col::EVENT_BYTES, 64);
-        columns.end_row();
-        columns.finish().unwrap().unwrap().batch
-    }
-
-    /// The trace columns as hudi-rs `Table::append` takes them: no record key column.
-    fn data_batch(span_id: &str) -> HudiBatch {
-        let batch = batch(span_id);
-        let mut columns: Vec<ArrayRef> = batch
-            .columns()
-            .iter()
-            .map(|column| match column.data_type() {
-                DataType::Map(..) => map_as_entries(column).unwrap(),
-                _ => column.clone(),
-            })
-            .collect();
-        columns.push(Arc::new(StringArray::from(vec![
-            "2026-02-10";
-            batch.num_rows()
-        ])));
-        arrow_bridge::to_hudi(RecordBatch::try_new(table_schema(V1), columns).unwrap()).unwrap()
-    }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_commit_schema_is_the_one_hudi_rs_records_for_the_same_rows() {
-        let location = location("schema");
-        let root = crate::common::config::local_path(&location.storage_path).unwrap();
-        let _removed = Removed(root.clone());
-        let (mut table, _) = HudiWriter::open_table(&location, V1, Compression::Zstd(None))
+    async fn a_record_key_names_each_field_and_marks_missing_values() {
+        let location = location("keys");
+        let _removed = Removed(crate::common::config::local_path(&location.storage_path).unwrap());
+        let writer = HudiWriter::open(&location, V1, Compression::None, Duration::from_secs(60))
             .await
             .unwrap();
-        table.append([data_batch("a")]).await.unwrap();
-        let timeline = std::path::Path::new(&root).join("db/traces/traces_table/.hoodie/timeline");
-        let commit = std::fs::read_dir(timeline)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|ext| ext == "commit"))
-            .unwrap();
-        let metadata = hudi_core::metadata::commit::HoodieCommitMetadata::from_avro_bytes(
-            &std::fs::read(commit).unwrap(),
-        )
-        .unwrap();
-        let recorded = &metadata.extra_metadata.unwrap()["schema"];
-        let schema = arrow_bridge::to_hudi(RecordBatch::new_empty(table_schema(V1)))
-            .unwrap()
-            .schema();
-        let ours = crate::writer::hudi::transaction::avro_schema_json(&schema).unwrap();
-        assert_eq!(recorded, &ours);
-    }
-
-    #[test]
-    fn a_record_key_names_each_field_and_marks_missing_values() {
         let batch = RecordBatch::try_from_iter([
             (
                 "trace_id",
-                Arc::new(StringArray::from(vec![Some("t1"), None, Some("t3")])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("t1"), None, Some("t3")])) as _,
             ),
             (
                 "span_id",
-                Arc::new(StringArray::from(vec![Some("s1"), Some("s2"), Some("")])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("s1"), Some("s2"), Some("")])) as _,
             ),
         ])
         .unwrap();
-        let keys = record_keys(&batch).unwrap();
+        let batch = arrow_bridge::to_hudi(batch).unwrap();
+        let keys = hudi_core::keygen::record_key_column(&writer.configs, &batch).unwrap();
         let keys: Vec<_> = keys.iter().map(|key| key.unwrap()).collect();
         assert_eq!(
             keys,

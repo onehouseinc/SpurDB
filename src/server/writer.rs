@@ -280,7 +280,7 @@ impl Writer {
         }
         #[cfg(feature = "hudi")]
         if let Some(hudi) = &hudi {
-            if let Err(error) = hudi.commit_pending().await {
+            if let Err(error) = hudi.close().await {
                 tracing::warn!(%error, "hudi instant left pending at exit; the next start completes it");
             }
         }

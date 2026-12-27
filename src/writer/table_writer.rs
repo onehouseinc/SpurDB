@@ -42,4 +42,8 @@ impl EncodedFile {
 pub trait TableWriter: Send + Sync {
     fn encode(&self, input: EncodeInput<'_>) -> Result<EncodedFile, SinkError>;
     async fn persist(&self, file: EncodedFile) -> Result<(), SinkError>;
+    /// Why every later flush is refused, once only a restart helps.
+    fn stopped(&self) -> Option<String> {
+        None
+    }
 }

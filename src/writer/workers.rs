@@ -382,6 +382,11 @@ impl Workers {
         .map_err(|error| SinkError::Flush(format!("write task: {error}")))?
     }
 
+    /// Why this writer refuses every write until it restarts, if it does.
+    pub fn stopped(&self) -> Option<String> {
+        self.inner.shared.table_writer.stopped()
+    }
+
     pub fn buffered_records(&self) -> usize {
         self.inner.shared.records.load(Ordering::Acquire)
     }

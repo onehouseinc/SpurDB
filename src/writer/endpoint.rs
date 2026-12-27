@@ -128,7 +128,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/logs", post(unsupported_signal))
         .route("/v1development/profiles", post(unsupported_signal))
         .route("/v1/profiles", post(unsupported_signal))
-        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/health", get(health))
         .route("/metrics", get(render_metrics))
         .route("/debug/pprof", get(pprof_flamegraph))
         .with_state(state)
@@ -138,6 +138,17 @@ pub fn router(state: AppState) -> Router {
         .layer(body_idle_timeout())
         .layer(axum::middleware::from_fn(stamp_arrival))
         .layer(axum::middleware::from_fn(otlp_errors))
+}
+
+/// Fails once only a restart helps, so that an orchestrator restarts the process.
+async fn health(State(state): State<AppState>) -> Response {
+    match state.writer.stopped() {
+        None => StatusCode::OK.into_response(),
+        Some(cause) => {
+            let cause = telemetry::redact(&cause).into_owned();
+            (StatusCode::SERVICE_UNAVAILABLE, cause).into_response()
+        }
+    }
 }
 
 // google.rpc.Status without optional structured details.

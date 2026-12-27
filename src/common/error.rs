@@ -10,6 +10,10 @@ pub enum SinkError {
     Flush(String),
     #[error("storage: {0}")]
     Storage(String),
+    /// Another writer took over the Hudi instant, or may have.
+    #[cfg(feature = "hudi")]
+    #[error("storage: {0}")]
+    InstantLost(String),
     #[error("overloaded: {buffered} bytes buffered, limit {limit}")]
     Overloaded { buffered: usize, limit: usize },
 }

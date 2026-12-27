@@ -207,9 +207,9 @@ SpurDB uses Arrow types in memory and Parquet types in storage; the table below 
 | bool | `Boolean` | `boolean` | `boolean` |
 | timestamp | Parquet: `Timestamp(Microsecond, None)`; Iceberg: `Timestamp(Microsecond, Some("+00:00"))` | Parquet: `timestamp`; Iceberg: `timestamptz` | `long` with the `local-timestamp-micros` logical type |
 | list&lt;string&gt; | `List<Utf8>` | `list<string>` | `array<string>` |
-| Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` | `array<record<key: string, value: string>>`, one entry for each key |
+| Map&lt;String, String&gt; | `Map<Utf8, Utf8>` | `map<string, string>` | `map<string, string>`, a Parquet `MAP` of `key_value` entries with `key` and `value` |
 | json | `Utf8` holding a JSON object (`{"input":12,"total":12}`) | `string` | `string` |
 
-Hudi stores a map as a list of entries because hudi-rs does not write map columns; Spark's `map_from_entries` restores it. Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
+Hudi rows also carry the five `_hoodie_*` meta columns and `date`.
 
 Timestamps are truncated from the span's nanoseconds to microseconds.
