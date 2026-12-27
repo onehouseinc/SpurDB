@@ -35,6 +35,8 @@ struct Faults {
     fail_commit: AtomicI64,
     /// Added to every last-modified time, as a host clock that is behind the store's sees it.
     skew_seconds: AtomicI64,
+    /// Puts of paths that end with this fail.
+    fail_put: Mutex<Option<String>>,
     /// Real time that each delete of a write status takes.
     status_delete_ms: AtomicI64,
 }
@@ -48,6 +50,7 @@ impl Faults {
             crash_after: AtomicI64::new(i64::MAX),
             fail_commit: AtomicI64::new(0),
             skew_seconds: AtomicI64::new(0),
+            fail_put: Mutex::new(None),
             status_delete_ms: AtomicI64::new(0),
         })
     }
@@ -66,7 +69,9 @@ impl Faults {
             self.frozen.send_replace(true);
         }
         self.pass().await;
-        path.ends_with(".commit") && self.fail_commit.fetch_sub(1, SeqCst) == 1
+        let fails = self.fail_put.lock().unwrap().clone();
+        fails.is_some_and(|suffix| path.ends_with(&suffix))
+            || path.ends_with(".commit") && self.fail_commit.fetch_sub(1, SeqCst) == 1
     }
 
     fn before_change(&self) {
@@ -322,11 +327,10 @@ impl TestTable {
         faults.kill();
     }
 
-    /// Begins an instant next to the writer's open one, by its files and heartbeat: hudi-rs
-    /// refuses to.
-    fn start_beside(&self, writer: &HudiWriter) -> String {
+    /// Begins an instant next to one of the writer's, by its files and heartbeat: hudi-rs refuses
+    /// to.
+    fn start_beside(&self, open: &str) -> String {
         let hoodie = Path::new(&self.location("table").local_path().unwrap()).join(".hoodie");
-        let open = writer.open_instant();
         let live = (open.parse::<u64>().unwrap() + 1).to_string();
         for state in ["commit.requested", "inflight"] {
             std::fs::copy(
@@ -412,6 +416,27 @@ async fn write(writer: &HudiWriter, id: &str) -> Result<(), SinkError> {
     writer.persist(file).await
 }
 
+/// Commits what is open, then waits until the instant after it has begun ahead. None after an hour
+/// of the paused clock, so a writer that begins none fails its test and does not hang it.
+async fn try_commit_and_spare(writer: &HudiWriter) -> Option<String> {
+    let spare = async {
+        writer.commit_pending().await.unwrap();
+        loop {
+            if let Some(spare) = writer.staging().spare_transaction() {
+                return spare;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let hour = Duration::from_secs(3600);
+    tokio::time::timeout(hour, spare).await.ok()
+}
+
+async fn commit_and_spare(writer: &HudiWriter) -> String {
+    let spare = try_commit_and_spare(writer).await;
+    spare.expect("no spare instant began")
+}
+
 fn ids(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
@@ -479,11 +504,14 @@ fn a_start_beside_a_live_writer_is_refused_and_leaves_it_working() {
 #[test]
 fn a_writer_stalled_past_the_expiry_stops_and_no_acked_span_is_lost() {
     paused(async {
-        for (in_commit, next_closed) in [(false, false), (true, false), (false, true), (true, true)]
-        {
+        for case in 0..8 {
+            let (in_commit, next_closed, spare) = (case & 1 > 0, case & 2 > 0, case & 4 > 0);
             let table = TestTable::new().await;
             let faults = Faults::new();
             let stalled = table.open(&faults).await.unwrap();
+            if spare {
+                commit_and_spare(&stalled).await;
+            }
             write(&stalled, "a").await.unwrap();
             let request = if in_commit {
                 faults.freeze_at_commit.store(true, SeqCst);
@@ -529,6 +557,7 @@ fn a_writer_stalled_past_the_expiry_stops_and_no_acked_span_is_lost() {
                 .await
                 .unwrap();
             table.check(&acked, &ids(&["a", "b", "c", "d"])).await;
+            table.check_once().await;
         }
     });
 }
@@ -677,7 +706,7 @@ fn a_live_instant_that_is_not_this_writers_delays_commits_and_does_not_stop_it()
         let mut other = hudi_core::table::Table::new(&table.location("table").path())
             .await
             .unwrap();
-        let live = table.start_beside(&writer);
+        let live = table.start_beside(&writer.open_instant());
         write(&writer, "a").await.unwrap();
         writer.commit_pending().await.unwrap_err();
         assert_eq!(writer.stopped(), None);
@@ -685,6 +714,172 @@ fn a_live_instant_that_is_not_this_writers_delays_commits_and_does_not_stop_it()
         other.rollback(&live).await.unwrap();
         writer.commit_pending().await.unwrap();
         table.check(&ids(&["a", "b"]), &ids(&["a", "b"])).await;
+    });
+}
+
+/// The spare began before the other instant went live, so one commit goes through with it; the
+/// commit after that begins its instant itself and is refused, as without a spare.
+#[test]
+fn a_live_instant_begun_after_the_spare_delays_commits_one_commit_later() {
+    paused(async {
+        let table = TestTable::new().await;
+        let writer = table.open(&Faults::new()).await.unwrap();
+        let mut other = hudi_core::table::Table::new(&table.location("table").path())
+            .await
+            .unwrap();
+        let spare = commit_and_spare(&writer).await;
+        let live = table.start_beside(&spare);
+        write(&writer, "a").await.unwrap();
+        writer.commit_pending().await.unwrap();
+        assert_eq!(writer.open_instant(), spare);
+        for id in ["b", "c"] {
+            write(&writer, id).await.unwrap();
+            writer.commit_pending().await.unwrap_err();
+        }
+        assert_eq!(writer.stopped(), None);
+        assert_eq!(writer.staging().spare_transaction(), None);
+        table.check(&ids(&["a"]), &ids(&["a"])).await;
+        other.rollback(&live).await.unwrap();
+        commit_and_spare(&writer).await;
+        table
+            .check(&ids(&["a", "b", "c"]), &ids(&["a", "b", "c"]))
+            .await;
+        table.check_once().await;
+    });
+}
+
+#[test]
+fn a_close_leaves_no_spare_and_the_next_start_does_not_wait() {
+    paused(async {
+        let table = TestTable::new().await;
+        let writer = table.open(&Faults::new()).await.unwrap();
+        write(&writer, "a").await.unwrap();
+        commit_and_spare(&writer).await;
+        writer.close().await.unwrap();
+        assert_eq!(table.unfinished(), Vec::<String>::new());
+        let started = Instant::now();
+        let next = table.open(&Faults::new()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        next.close().await.unwrap();
+        table.check(&ids(&["a"]), &ids(&["a"])).await;
+    });
+}
+
+#[test]
+fn a_crash_with_a_spare_open_loses_no_acked_span_and_waits_no_longer() {
+    paused(async {
+        let table = TestTable::new().await;
+        let faults = Faults::new();
+        let writer = table.open(&faults).await.unwrap();
+        write(&writer, "a").await.unwrap();
+        let spare = commit_and_spare(&writer).await;
+        write(&writer, "b").await.unwrap();
+        faults.kill();
+        let pending = [writer.open_instant(), spare];
+        let left = table.unfinished();
+        for instant in &pending {
+            assert!(left.contains(&format!("{instant}.inflight")), "{left:?}");
+        }
+        let started = Instant::now();
+        let next = table.open(&Faults::new()).await.unwrap();
+        assert!(started.elapsed() < BOUND, "{:?}", started.elapsed());
+        next.close().await.unwrap();
+        assert_eq!(table.unfinished(), Vec::<String>::new());
+        table.check(&ids(&["a", "b"]), &ids(&["a", "b"])).await;
+        table.check_once().await;
+    });
+}
+
+#[test]
+fn a_spare_whose_heartbeat_expired_is_replaced_and_the_writer_goes_on() {
+    paused(async {
+        let table = TestTable::new().await;
+        let faults = Faults::new();
+        let writer = table.open(&faults).await.unwrap();
+        let spare = commit_and_spare(&writer).await;
+        *faults.fail_put.lock().unwrap() = Some(format!(".heartbeat/{spare}"));
+        tokio::time::sleep(EXPIRY + 2 * LEASE.interval).await;
+        write(&writer, "a").await.unwrap();
+        commit_and_spare(&writer).await;
+        assert_ne!(writer.open_instant(), spare);
+        write(&writer, "b").await.unwrap();
+        assert_eq!(writer.stopped(), None);
+        writer.close().await.unwrap();
+        assert_eq!(table.unfinished(), Vec::<String>::new());
+        assert!(!table.commits().contains_key(&spare));
+        table.check(&ids(&["a", "b"]), &ids(&["a", "b"])).await;
+    });
+}
+
+/// Dies at each write of the commit that replaces an expired spare. Where that leaves a rollback
+/// half done, the next writer still commits, archives and keeps every row.
+#[test]
+fn a_crash_while_an_expired_spare_is_rolled_back_holds_nothing_up() {
+    paused(async {
+        let mut half_done = 0;
+        for step in 0.. {
+            let table = TestTable::new().await;
+            let faults = Faults::new();
+            let writer = table.open(&faults).await.unwrap();
+            let spare = commit_and_spare(&writer).await;
+            *faults.fail_put.lock().unwrap() = Some(format!(".heartbeat/{spare}"));
+            tokio::time::sleep(EXPIRY + 2 * LEASE.interval).await;
+            write(&writer, "a").await.unwrap();
+            faults.crash_after.store(step, SeqCst);
+            if try_commit_and_spare(&writer).await.is_some() {
+                assert!(half_done > 2, "only {half_done} of {step} crashes");
+                return;
+            }
+            let left = table.unfinished();
+            if !left.iter().any(|name| name.contains(".rollback.")) {
+                continue;
+            }
+            half_done += 1;
+            let next = table.open(&Faults::new()).await.unwrap();
+            let mut acked = ids(&["a"]);
+            // Archives down to 20 commits above 30.
+            for commit in 0..34 {
+                let id = format!("{commit}");
+                write(&next, &id).await.unwrap();
+                acked.insert(id);
+                next.commit_pending().await.unwrap();
+            }
+            next.close().await.unwrap();
+            let active = table.commits().len();
+            assert!((20..=30).contains(&active), "step {step}: {active} commits");
+            // The rollback itself may stay pending: a start finishes one only if its target is.
+            let mut unfinished = table.unfinished();
+            unfinished.retain(|name| !name.contains(".rollback."));
+            assert_eq!(unfinished, Vec::<String>::new(), "step {step}: {left:?}");
+            // Not an incremental read: hudi-rs leaves archived commits out of it.
+            let stored = table.ids(hudi_core::table::QueryType::Snapshot).await;
+            assert_eq!(stored, Vec::from_iter(acked), "step {step}: {left:?}");
+        }
+    });
+}
+
+#[test]
+fn a_spare_that_cannot_begin_fails_no_commit_and_the_next_one_begins_its_own() {
+    paused(async {
+        let table = TestTable::new().await;
+        let faults = Faults::new();
+        let writer = table.open(&faults).await.unwrap();
+        let spare = commit_and_spare(&writer).await;
+        *faults.fail_put.lock().unwrap() = Some(".inflight".into());
+        write(&writer, "a").await.unwrap();
+        writer.commit_pending().await.unwrap();
+        assert_eq!(writer.open_instant(), spare);
+        // The commit has to begin an instant itself now, and cannot.
+        write(&writer, "b").await.unwrap();
+        writer.commit_pending().await.unwrap_err();
+        assert_eq!(writer.staging().spare_transaction(), None);
+        *faults.fail_put.lock().unwrap() = None;
+        writer.commit_pending().await.unwrap();
+        assert_ne!(writer.open_instant(), spare);
+        writer.close().await.unwrap();
+        assert_eq!(table.unfinished(), Vec::<String>::new());
+        table.check(&ids(&["a", "b"]), &ids(&["a", "b"])).await;
+        table.check_once().await;
     });
 }
 

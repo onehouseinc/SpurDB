@@ -146,6 +146,15 @@ impl HudiTable {
         table.pending_commits().await.map_err(hudi("timeline"))
     }
 
+    /// Whether an instant this writer began can still commit. Reads no storage.
+    async fn is_live(&self, instant: &str) -> bool {
+        let table = self.table.lock().await;
+        match table.as_ref() {
+            Some(table) => table.has_live_heartbeat(instant).await.unwrap_or(false),
+            None => false,
+        }
+    }
+
     /// When the store last saw the instant's heartbeat, by the store's clock.
     async fn heartbeat(&self, instant: &str) -> Result<Option<DateTime<Utc>>, SinkError> {
         let table = self.table.lock().await;
@@ -416,6 +425,10 @@ struct Inner {
     open: std::sync::Mutex<Arc<Open>>,
     /// Transactions whose commit failed after their successor began; retried first.
     unfinished: tokio::sync::Mutex<Vec<(String, Vec<WriteStatus>)>>,
+    /// The instant the next seal opens, begun ahead so its requests do not delay the commit;
+    /// changed only under `unfinished`. So an instant is always pending while another commits, and
+    /// hudi-rs then skips metadata table compaction: that table must stay off.
+    spare: std::sync::Mutex<Option<String>>,
     /// Cleared when the commit task ends, after which nothing may be acked.
     committing: AtomicBool,
     /// Why this writer stopped, once another writer has taken over the table.
@@ -550,6 +563,7 @@ impl StagedCommits {
             log,
             open: std::sync::Mutex::new(Open::new(first)),
             unfinished: Default::default(),
+            spare: Default::default(),
             committing: AtomicBool::new(true),
             taken_over: Default::default(),
             #[cfg(any(test, feature = "test-util"))]
@@ -620,6 +634,15 @@ impl StagedCommits {
         let statuses = open.staged.lock().unwrap().clone();
         self.inner.commit(&open.id, statuses, true).await?;
         open.staged.lock().unwrap().clear();
+        let spare = self.inner.spare.lock().unwrap().clone();
+        if let Some(spare) = spare {
+            // Completed empty: a crash inside a rollback would leave that rollback pending.
+            match self.inner.commit(&spare, Vec::new(), true).await {
+                Err(error) if instant_taken(&error) => self.inner.discard(&spare).await,
+                completed => drop(completed?),
+            }
+            *self.inner.spare.lock().unwrap() = None;
+        }
         Ok(())
     }
 
@@ -637,6 +660,11 @@ impl StagedCommits {
     #[cfg(any(test, feature = "test-util"))]
     pub fn open_transaction(&self) -> String {
         self.inner.open.lock().unwrap().id.clone()
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn spare_transaction(&self) -> Option<String> {
+        self.inner.spare.lock().unwrap().clone()
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -715,7 +743,65 @@ impl Inner {
         Ok(())
     }
 
-    /// Begins the next transaction, then commits the previous one once its files finish. An
+    /// Begins an instant, which hudi-rs refuses while another writer's is live.
+    async fn begin(&self) -> Result<String, SinkError> {
+        match self.table.begin().await {
+            // The other instant may be this writer's own, left by a begin that failed.
+            Err(error) if instant_taken(&error) => {
+                let open = self.open.lock().unwrap().id.clone();
+                Err(if self.table.pending().await?.contains(&open) {
+                    error
+                } else {
+                    self.stop_taken_over(&open, error)
+                })
+            }
+            begun => begun,
+        }
+    }
+
+    /// Begins the spare, unless there is one or a failed commit comes first.
+    async fn prepare(&self) -> Result<(), SinkError> {
+        let unfinished = self.unfinished.lock().await;
+        let wanted = unfinished.is_empty() && self.spare.lock().unwrap().is_none();
+        if wanted && self.committing.load(Ordering::Acquire) {
+            let started = std::time::Instant::now();
+            let spare = self.begin().await;
+            // Apart from `hudi_commit`, whose timer has ended.
+            crate::common::telemetry::record_sink_stage(
+                "hudi_begin_spare",
+                started.elapsed().as_secs_f64(),
+            );
+            *self.spare.lock().unwrap() = Some(spare?);
+        }
+        Ok(())
+    }
+
+    /// The spare, or a new instant without one. A spare whose heartbeat expired cannot commit.
+    async fn next(&self) -> Result<String, SinkError> {
+        let spare = self.spare.lock().unwrap().clone();
+        let next = match spare {
+            Some(spare) if self.table.is_live(&spare).await => spare,
+            spare => {
+                // Begun first: that fails while another writer is live, which may own the spare.
+                let next = self.begin().await?;
+                if let Some(expired) = spare {
+                    self.discard(&expired).await;
+                }
+                next
+            }
+        };
+        *self.spare.lock().unwrap() = None;
+        Ok(next)
+    }
+
+    /// Rolls back an instant that no file went to. Its heartbeat ends even if that fails.
+    async fn discard(&self, instant: &str) {
+        if let Err(error) = self.table.rollback(instant).await {
+            tracing::warn!(%error, instant, "an unused hudi instant stays pending; the next start completes it");
+        }
+    }
+
+    /// Opens the next transaction, then commits the previous one once its files finish. An
     /// idle transaction stays open rather than committing empty. Returns how long ago the commit
     /// was stored, zero without one.
     async fn seal(&self) -> Result<Duration, SinkError> {
@@ -731,19 +817,7 @@ impl Inner {
         if !busy {
             return Ok(Duration::ZERO);
         }
-        let next = match self.table.begin().await {
-            Ok(next) => Open::new(next),
-            // The other instant may be this writer's own, left by a begin that failed.
-            Err(error) if instant_taken(&error) => {
-                let open = self.open.lock().unwrap().id.clone();
-                return Err(if self.table.pending().await?.contains(&open) {
-                    error
-                } else {
-                    self.stop_taken_over(&open, error)
-                });
-            }
-            Err(error) => return Err(error),
-        };
+        let next = Open::new(self.next().await?);
         #[cfg(any(test, feature = "test-util"))]
         {
             if let Some(hook) = &*self.hooks.after_begin.lock().unwrap() {
@@ -797,7 +871,8 @@ async fn commit_loop(
     // Declared first, so a panic marks this writer stopped before it releases the waiting callers.
     let mut waiting = Vec::new();
     let committing = Committing(inner.clone());
-    // The interval runs from when the last commit was stored, so its cleanup does not add to it.
+    // The interval runs from when the last commit was stored, so neither its cleanup nor beginning
+    // the spare adds to it.
     let mut until = Instant::now() + interval;
     loop {
         tokio::select! {
@@ -830,6 +905,12 @@ async fn commit_loop(
         }
         for done in waiting.drain(..) {
             let _ = done.send(outcome.clone());
+        }
+        if let Err(error) = inner.prepare().await {
+            if inner.taken_over.lock().unwrap().is_some() {
+                return;
+            }
+            tracing::warn!(%error, "cannot begin the next hudi instant ahead; the next commit begins it");
         }
     }
 }

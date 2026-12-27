@@ -20,16 +20,23 @@ The code is in `src/writer/hudi/staging.rs`, the tests in `tests/hudi_lease.rs`.
 
 - **Flush.** Create the marker, store the data file, store the file's write status under
   `.hoodie/.spurdb-staged/<instant>/`, then ack.
-- **Commit.** Begin the next instant, stop flushes into the open one, wait for those in flight,
-  commit the open instant with all its statuses, then delete the stored statuses.
+- **Commit.** Send new flushes to the spare instant, wait for those in flight into the open one,
+  commit that one with all its statuses, delete the stored statuses, then begin the next spare. One
+  loop does this in order, on an interval that runs from when the last commit was stored.
+- **Spare.** The instant that the next commit opens. No file goes to it before. Without one, because
+  beginning it failed or its heartbeat expired, the commit begins an instant first, and rolls an
+  expired spare back. The writer always has a pending instant while another commits, and hudi-rs
+  then skips metadata table compaction, so the metadata table must stay off; the writer refuses a
+  table that has it.
 - **Heartbeat.** hudi-rs stores `.hoodie/.heartbeat/<instant>` before the instant is on the
   timeline and refreshes it every 5 s. A refresh that takes longer than 5 s counts as missed. It
   refuses to commit an instant whose last refresh is older than the expiry.
 - **Start.** Read the heartbeat of every pending instant until none has changed for the expiry,
   then complete each one with its stored statuses. Roll back one that cannot be completed: a crash
-  left it half begun, or another engine did. After 40 s, at the next
-  poll, refuse to start if any heartbeat changed in the last 30 s, even if its writer died since; the next attempt starts.
-- **Shutdown.** Commit, refuse new flushes, then commit the open instant with what arrived meanwhile.
+  left it half begun, or another engine did. After 40 s, at the next poll, refuse to start if any
+  heartbeat changed in the last 30 s, even if its writer died since; the next attempt starts.
+- **Shutdown.** Commit, refuse new flushes, commit the open instant with what arrived meanwhile, then
+  complete the spare without files.
 
 ## Claims
 
@@ -61,7 +68,7 @@ clock skew does not matter.
 
 **A restart finishes in bounded time.** After a shutdown nothing is pending and it does not wait.
 After a crash it waits 30 s and at most one poll (2.5 s), plus the requests to complete the pending
-instants, of which there are normally one or two.
+instants, of which there are normally two or three.
 
 ## When an assumption breaks
 
@@ -72,8 +79,10 @@ instants, of which there are normally one or two.
 - **A second writer runs anyway**, after such a stall. The first one stops at its next commit, so it
   can ack for up to one commit interval more. Those spans are committed by its next restart if the
   other writer completed or rolled back their instant. Two cases are not repaired: files the other
-  writer deleted are lost, and files of an instant that was archived meanwhile are in no
-  commit, so only snapshot reads return them.
+  writer deleted are lost, and files of an instant that was archived meanwhile are in no commit, so
+  only snapshot reads return them. hudi-rs looks for another live writer when an instant begins,
+  which for a spare is one commit before it is used; what protects a commit is that hudi-rs refuses
+  one whose instant is no longer pending or whose heartbeat expired.
 - **A commit lands after the expiry** (assumption 3). The instant then has two completed files.
   hudi-rs has no lock between processes that would prevent it. Both name the same files, since the
   statuses were stored before the first commit was sent, and hudi-rs and Spark read each row once.
