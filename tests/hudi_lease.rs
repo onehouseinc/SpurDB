@@ -35,6 +35,8 @@ struct Faults {
     fail_commit: AtomicI64,
     /// Added to every last-modified time, as a host clock that is behind the store's sees it.
     skew_seconds: AtomicI64,
+    /// Real time that each delete of a write status takes.
+    status_delete_ms: AtomicI64,
 }
 
 impl Faults {
@@ -46,6 +48,7 @@ impl Faults {
             crash_after: AtomicI64::new(i64::MAX),
             fail_commit: AtomicI64::new(0),
             skew_seconds: AtomicI64::new(0),
+            status_delete_ms: AtomicI64::new(0),
         })
     }
 
@@ -156,6 +159,10 @@ macro_rules! faulty_store {
                         async move {
                             faults.before_change();
                             faults.pass().await;
+                            if matches!(&path, Ok(p) if p.as_ref().contains(".spurdb-staged")) {
+                                let ms = faults.status_delete_ms.load(SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                            }
                             path
                         }
                     });
@@ -249,11 +256,10 @@ impl TestTable {
             hudi: Arc::new(hudi_store::Store(Default::default(), faults.clone())),
             own: Arc::new(own_store::Store(Default::default(), faults.clone())),
         };
-        let day = Duration::from_secs(86_400);
         HudiWriter::open_with(
             &self.location(&link),
             Compression::Zstd(None),
-            day,
+            INTERVAL,
             LEASE,
             Some(stores),
         )
@@ -410,6 +416,8 @@ fn ids(ids: &[&str]) -> BTreeSet<String> {
     ids.iter().map(|id| id.to_string()).collect()
 }
 
+/// Tests commit on request only.
+const INTERVAL: Duration = Duration::from_secs(86_400);
 const EXPIRY: Duration = Duration::from_secs(30);
 /// The start limit, one more poll, and the restart's own requests.
 const BOUND: Duration = Duration::from_secs(43);
@@ -693,6 +701,28 @@ fn a_writer_whose_commit_task_panicked_does_not_block_the_next_start() {
         next.close().await.unwrap();
         table.check(&ids(&["a"]), &ids(&["a"])).await;
         assert!(writer.stopped().is_some());
+    });
+}
+
+#[test]
+fn the_wait_for_the_next_commit_runs_from_the_last_one_not_from_its_cleanup() {
+    paused(async {
+        let table = TestTable::new().await;
+        let faults = Faults::new();
+        faults.status_delete_ms.store(300, SeqCst);
+        let writer = table.open(&faults).await.unwrap();
+        let waits = &writer.staging().hooks().waits;
+        write(&writer, "a").await.unwrap();
+        writer.commit_pending().await.unwrap();
+        // Nothing to commit, so the wait after it is a whole interval again.
+        writer.commit_pending().await.unwrap();
+        let waits = waits.lock().unwrap().clone();
+        assert!(
+            waits[0] <= INTERVAL - Duration::from_millis(300),
+            "{waits:?}"
+        );
+        assert!(waits[0] > INTERVAL - Duration::from_secs(60), "{waits:?}");
+        assert_eq!(waits[1], INTERVAL);
     });
 }
 

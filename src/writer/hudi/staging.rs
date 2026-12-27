@@ -103,13 +103,18 @@ impl HudiTable {
             .map_err(hudi("begin"))
     }
 
-    async fn commit(&self, instant: &str, statuses: Vec<WriteStatus>) -> Result<(), SinkError> {
+    /// Returns the instant's completion time, which hudi-rs takes just before it stores the commit.
+    async fn commit(
+        &self,
+        instant: &str,
+        statuses: Vec<WriteStatus>,
+    ) -> Result<Option<String>, SinkError> {
         let mut table = self.table.lock().await;
         let table = table.as_mut().ok_or_else(released)?;
         table
             .commit(instant, statuses, &self.schema, &CommitOptions::new())
             .await
-            .map(|_| ())
+            .map(|result| result.completion_time)
             .map_err(hudi("commit"))
     }
 
@@ -397,6 +402,8 @@ pub struct Hooks {
     pub panic_in_seal: AtomicBool,
     /// Ends a commit with an error at a step, as a crash there would.
     pub stop_at: std::sync::atomic::AtomicU8,
+    /// How long the commit task waits after each seal.
+    pub waits: std::sync::Mutex<Vec<Duration>>,
 }
 
 pub const STOP_BEFORE_COMMIT: u8 = 1;
@@ -675,18 +682,19 @@ impl Inner {
         id: &str,
         statuses: Vec<WriteStatus>,
         retry: bool,
-    ) -> Result<(), SinkError> {
+    ) -> Result<Option<String>, SinkError> {
         self.stop(STOP_BEFORE_COMMIT)?;
-        if retry {
+        let completion = if retry {
             self.table.recommit(id, statuses).await?;
+            None
         } else {
-            self.table.commit(id, statuses).await?;
-        }
+            self.table.commit(id, statuses).await?
+        };
         self.stop(STOP_AFTER_COMMIT)?;
         if let Err(error) = self.log.clear(id).await {
             tracing::warn!(%error, transaction = id, "statuses of a committed transaction remain; the next start clears them");
         }
-        Ok(())
+        Ok(completion)
     }
 
     /// Retries the transactions whose commit failed.
@@ -708,19 +716,20 @@ impl Inner {
     }
 
     /// Begins the next transaction, then commits the previous one once its files finish. An
-    /// idle transaction stays open rather than committing empty.
-    async fn seal(&self) -> Result<(), SinkError> {
+    /// idle transaction stays open rather than committing empty. Returns how long ago the commit
+    /// was stored, zero without one.
+    async fn seal(&self) -> Result<Duration, SinkError> {
         let mut unfinished = self.unfinished.lock().await;
         self.finish(&mut unfinished).await?;
         if !self.committing.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(Duration::ZERO);
         }
         let busy = {
             let open = self.open.lock().unwrap();
             open.writing.load(Ordering::Acquire) > 0 || !open.staged.lock().unwrap().is_empty()
         };
         if !busy {
-            return Ok(());
+            return Ok(Duration::ZERO);
         }
         let next = match self.table.begin().await {
             Ok(next) => Open::new(next),
@@ -751,16 +760,33 @@ impl Inner {
             hook();
         }
         let statuses = std::mem::take(&mut *sealed.staged.lock().unwrap());
-        if let Err(error) = self.commit(&sealed.id, statuses.clone(), false).await {
-            unfinished.push((sealed.id.clone(), statuses));
-            return Err(if instant_taken(&error) {
-                self.stop_taken_over(&sealed.id, error)
-            } else {
-                error
-            });
+        let called = std::time::Instant::now();
+        match self.commit(&sealed.id, statuses.clone(), false).await {
+            Ok(completion) => Ok(stored_ago(
+                completion.as_deref(),
+                Utc::now(),
+                called.elapsed(),
+            )),
+            Err(error) => {
+                unfinished.push((sealed.id.clone(), statuses));
+                Err(if instant_taken(&error) {
+                    self.stop_taken_over(&sealed.id, error)
+                } else {
+                    error
+                })
+            }
         }
-        Ok(())
     }
+}
+
+/// How long ago a commit completed, at most the time `since_call`: a clock that jumped or a table
+/// in another time zone must not make commits run back to back.
+fn stored_ago(completion: Option<&str>, now: DateTime<Utc>, since_call: Duration) -> Duration {
+    completion
+        .and_then(|time| chrono::NaiveDateTime::parse_from_str(time, "%Y%m%d%H%M%S%3f").ok())
+        .and_then(|time| (now - time.and_utc()).to_std().ok())
+        .unwrap_or_default()
+        .min(since_call)
 }
 
 async fn commit_loop(
@@ -771,9 +797,11 @@ async fn commit_loop(
     // Declared first, so a panic marks this writer stopped before it releases the waiting callers.
     let mut waiting = Vec::new();
     let committing = Committing(inner.clone());
+    // The interval runs from when the last commit was stored, so its cleanup does not add to it.
+    let mut until = Instant::now() + interval;
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep_until(until) => {}
             request = requests.recv() => match request {
                 Some(done) => waiting.push(done),
                 None => return,
@@ -783,7 +811,12 @@ async fn commit_loop(
             waiting.push(done);
         }
         let started = std::time::Instant::now();
-        let outcome = inner.seal().await.map_err(|error| error.to_string());
+        let sealed = inner.seal().await;
+        let wait = interval.saturating_sub(*sealed.as_ref().unwrap_or(&Duration::ZERO));
+        #[cfg(any(test, feature = "test-util"))]
+        inner.hooks.waits.lock().unwrap().push(wait);
+        until = Instant::now() + wait;
+        let outcome = sealed.map(|_| ()).map_err(|error| error.to_string());
         crate::common::telemetry::record_sink_stage("hudi_commit", started.elapsed().as_secs_f64());
         if let Err(error) = &outcome {
             tracing::error!(%error, "commit failed; the transaction stays open and is retried");
@@ -804,6 +837,29 @@ async fn commit_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_is_never_counted_as_stored_before_its_call() {
+        let now = DateTime::parse_from_rfc3339("2026-12-24T18:00:02.500Z")
+            .unwrap()
+            .to_utc();
+        let ms = Duration::from_millis;
+        for (completion, since_call, ago) in [
+            (Some("20261224180001200"), ms(1_700), ms(1_300)),
+            // The clock jumped ahead, or the table's zone is behind UTC.
+            (Some("20261224100001200"), ms(1_700), ms(1_700)),
+            // The clock jumped back, or the table's zone is ahead of UTC.
+            (Some("20261225020001200"), ms(1_700), ms(0)),
+            (Some("not a time"), ms(1_700), ms(0)),
+            (None, ms(1_700), ms(0)),
+        ] {
+            assert_eq!(
+                stored_ago(completion, now, since_call),
+                ago,
+                "{completion:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_lost_instant_is_taken_not_a_conflict_over_files_or_schema() {
