@@ -725,7 +725,7 @@ fn data_files(location: &TableLocation) -> Vec<String> {
 
 /// A flush that takes the open instant while a seal swaps it out is part of that instant's
 /// commit, also when the commit fails once and is retried.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flush_taking_the_instant_during_a_seal_is_in_its_commit_after_a_retry() {
     use spurdb::writer::hudi::staging::STOP_BEFORE_COMMIT;
     use std::sync::atomic::Ordering::Release;
@@ -734,13 +734,22 @@ async fn a_flush_taking_the_instant_during_a_seal_is_in_its_commit_after_a_retry
     write(&workers, vec![span("before", 0)]).await;
     let sealed = writer.open_instant();
     let hooks = writer.staging().hooks();
+    let (taking, wait_taking) = std::sync::mpsc::channel::<()>();
     let (drained, wait_drained) = std::sync::mpsc::channel::<()>();
     let wait_drained = Arc::new(std::sync::Mutex::new(Some(wait_drained)));
     // Waits for the seal to find no file in flight; with the flush counted under the swap
     // lock the seal cannot get there first, so the wait only ends at its bound.
     *hooks.in_stage.lock().unwrap() = Some(Box::new(move || {
         if let Some(wait) = wait_drained.lock().unwrap().take() {
+            let _ = taking.send(());
             let _ = wait.recv_timeout(Duration::from_millis(500));
+        }
+    }));
+    // Holds the swap until the flush has the instant; else beginning the next one can win the race.
+    let wait_taking = std::sync::Mutex::new(Some(wait_taking));
+    *hooks.after_begin.lock().unwrap() = Some(Box::new(move || {
+        if let Some(wait) = wait_taking.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
         }
     }));
     *hooks.after_drained.lock().unwrap() = Some(Box::new(move || {
@@ -757,6 +766,7 @@ async fn a_flush_taking_the_instant_during_a_seal_is_in_its_commit_after_a_retry
     seal.unwrap_err();
     stop_at.store(0, Release);
     *hooks.in_stage.lock().unwrap() = None;
+    *hooks.after_begin.lock().unwrap() = None;
     *hooks.after_drained.lock().unwrap() = None;
 
     assert_eq!(span_ids(&writer).await, ["before", "raced"]);
