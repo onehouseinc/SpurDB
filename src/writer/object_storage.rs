@@ -140,7 +140,17 @@ pub(crate) fn parse_target_with(
 ) -> Result<(Arc<dyn ObjectStore>, ObjectPath), SinkError> {
     let parsed =
         url::Url::parse(url).map_err(|e| SinkError::Storage(format!("bad sink url {url}: {e}")))?;
+    let opts = url_options(url, &parsed, extra)?;
+    store_from_env(&parsed, opts)
+        .map_err(|error| SinkError::Storage(format!("unsupported sink url {url}: {error}")))
+}
 
+/// The URL's `?key=value` options, then `extra`, then for S3 the bucket's region.
+pub(crate) fn url_options(
+    url: &str,
+    parsed: &url::Url,
+    extra: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, SinkError> {
     let opts: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -189,9 +199,7 @@ pub(crate) fn parse_target_with(
         tracing::info!(%region, "s3 region");
         opts.push(("region".to_string(), region));
     }
-
-    store_from_env(&parsed, opts)
-        .map_err(|error| SinkError::Storage(format!("unsupported sink url {url}: {error}")))
+    Ok(opts)
 }
 
 /// Like `object_store::parse_url_opts`, but IRSA, Pod Identity and `AWS_*` keys apply.

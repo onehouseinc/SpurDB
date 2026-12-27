@@ -97,6 +97,7 @@ cargo check --no-default-features --lib --features read
 cargo test --no-default-features --features "$F"
 cargo clippy --no-default-features --all-targets --features duckdb-engine,dashboard,grpc -- -D warnings
 cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,grpc -- -D warnings
+cargo clippy --no-default-features --lib --bins --features profile,jemalloc,duckdb-engine,dashboard,grpc,hudi -- -D warnings
 cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_service
 cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_snapshot_tests
 cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib server

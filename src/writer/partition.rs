@@ -24,8 +24,15 @@ pub fn day_of(micros: i64) -> NaiveDate {
         })
 }
 
+/// The partition key's name in a hive-style directory, and the Hudi table's partition column.
+pub const COLUMN: &str = "date";
+
+pub fn value(day: NaiveDate) -> String {
+    day.format("%Y-%m-%d").to_string()
+}
+
 pub fn dir(day: NaiveDate) -> String {
-    format!("date={}", day.format("%Y-%m-%d"))
+    format!("{COLUMN}={}", value(day))
 }
 
 fn start_times(batch: &RecordBatch) -> Result<&TimestampMicrosecondArray, SinkError> {
