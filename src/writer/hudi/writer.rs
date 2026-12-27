@@ -10,7 +10,7 @@ use crate::common::error::SinkError;
 use crate::common::schema::{SchemaVersion, VERSION_METADATA_KEY};
 use crate::writer::hudi::arrow_bridge;
 use crate::writer::hudi::staging::{
-    hudi, HudiTable, Lease, Orphaned, StagedCommits, StatusLog, LEASE,
+    hudi, object_at, HudiTable, Lease, Orphaned, StagedCommits, StatusLog, LEASE,
 };
 use crate::writer::object_storage::{parse_target_with, url_options};
 use crate::writer::table_writer::{EncodeInput, EncodedFile, TableWriter};
@@ -203,7 +203,7 @@ impl HudiWriter {
             Some(stores) => (stores.hudi, stores.own),
             None => (Arc::from(handle_store), store),
         };
-        let log = StatusLog::new(store.clone(), root.clone().join(".hoodie"));
+        let log = StatusLog::new(store.clone(), root.clone());
         let mut keyed = vec![Arc::new(arrow59::datatypes::Field::new(
             "_hoodie_record_key",
             arrow59::datatypes::DataType::Utf8,
@@ -254,9 +254,7 @@ impl HudiWriter {
             let (Some(path), Some(partition)) = (&stat.path, &stat.partition_path) else {
                 continue;
             };
-            let object = path
-                .split('/')
-                .fold(root.clone(), |dir, part| dir.join(part));
+            let object = object_at(root, path);
             let failed = |e| SinkError::Storage(format!("hudi restore {path}: {e}"));
             // Named after the original, so a restart finds the copy if this restore is cut short:
             // by then it is committed, or deleted.
@@ -296,9 +294,11 @@ impl HudiWriter {
         }
         self.commits.clear(&transaction).await?;
         if deleted > 0 {
-            tracing::error!(instant = %transaction, files = deleted, "another writer deleted files of acked spans, which are lost");
+            tracing::error!(instant = %transaction, files = deleted, "recorded hudi files are gone; their spans are lost if they were acked");
         }
-        tracing::warn!(instant = %transaction, files = files - deleted, "another writer rolled back or completed an instant without all its acked spans; they are committed again");
+        if files > deleted {
+            tracing::warn!(instant = %transaction, files = files - deleted, "another writer rolled back or completed an instant without all its acked spans; they are committed again");
+        }
         Ok(())
     }
 

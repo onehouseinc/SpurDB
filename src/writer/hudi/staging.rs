@@ -173,9 +173,16 @@ fn instant_taken(error: &SinkError) -> bool {
     matches!(error, SinkError::InstantLost(_))
 }
 
+/// The object of a path that a write status names relative to the table.
+pub(super) fn object_at(table: &Path, path: &str) -> Path {
+    path.split('/')
+        .fold(table.clone(), |dir, part| dir.join(part))
+}
+
 /// Durable write statuses by transaction, one object per staged file.
 pub struct StatusLog {
     store: Arc<dyn ObjectStore>,
+    table: Path,
     hoodie: Path,
     root: Path,
 }
@@ -186,10 +193,12 @@ fn storage(step: &str, error: impl std::fmt::Display) -> SinkError {
 
 impl StatusLog {
     /// Inside `.hoodie`, where readers ignore it.
-    pub fn new(store: Arc<dyn ObjectStore>, hoodie: Path) -> Self {
+    pub fn new(store: Arc<dyn ObjectStore>, table: Path) -> Self {
+        let hoodie = table.clone().join(".hoodie");
         let root = hoodie.clone().join(".spurdb-staged");
         Self {
             store,
+            table,
             hoodie,
             root,
         }
@@ -235,6 +244,37 @@ impl StatusLog {
             statuses.push(serde_json::from_slice(&bytes).map_err(|e| storage("decode", e))?);
         }
         Ok(statuses)
+    }
+
+    /// The statuses whose file exists; hudi-rs refuses to recommit any other. A commit deletes the
+    /// file of a status it was not given, one whose put was stored but reported as failed.
+    async fn with_files(
+        &self,
+        transaction: &str,
+        statuses: Vec<WriteStatus>,
+    ) -> Result<Vec<WriteStatus>, SinkError> {
+        let found: Vec<_> = futures::stream::iter(statuses)
+            .map(|status| async move {
+                let Some(path) = status.stat().path.clone() else {
+                    return Ok(Some(status));
+                };
+                match self.store.head(&object_at(&self.table, &path)).await {
+                    Ok(_) => Ok(Some(status)),
+                    Err(object_store::Error::NotFound { .. }) => {
+                        tracing::error!(
+                            transaction,
+                            path,
+                            "a recorded hudi file is gone; its spans are lost if they were acked"
+                        );
+                        Ok(None)
+                    }
+                    Err(e) => Err(storage("head", e)),
+                }
+            })
+            .buffer_unordered(32)
+            .try_collect()
+            .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     async fn transactions(&self) -> Result<Vec<String>, SinkError> {
@@ -517,6 +557,7 @@ impl StagedCommits {
     ) -> Result<(Self, Vec<Orphaned>), SinkError> {
         for (transaction, completable) in &abandoned(&table, &log, lease).await? {
             let statuses = log.load(transaction).await?;
+            let statuses = log.with_files(transaction, statuses).await?;
             let files = statuses.len();
             if *completable || files > 0 {
                 match table.recommit(transaction, statuses).await {
@@ -535,6 +576,10 @@ impl StagedCommits {
         let mut orphaned = Vec::new();
         for transaction in log.transactions().await? {
             let mut statuses = log.load(&transaction).await?;
+            // A local store keeps the empty directory of every instant.
+            if statuses.is_empty() {
+                continue;
+            }
             // Committed before its statuses were cleared: recommitting only removes its markers.
             match table.recommit(&transaction, statuses.clone()).await {
                 Ok(()) => {

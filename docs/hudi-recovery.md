@@ -50,7 +50,9 @@ so when a process dies, each acked file is in one of three states:
   that and deletes the statuses.
 - Its instant is completed and the statuses are deleted. Nothing is left to do.
 
-A file with no stored status was never acked. Completing its instant deletes it, by its marker.
+A file with no stored status was never acked. Completing its instant deletes it, by its marker. A
+status can be stored although its request failed, so its flush was not acked; the next commit deletes
+that file, and a start leaves out a status whose file is gone.
 
 **A completed instant names every acked file, once.** A running writer retries a failed commit only
 through hudi-rs `recommit`, with the same statuses, which does nothing for a completed instant. If
@@ -83,6 +85,9 @@ instants, of which there are normally two or three.
   only snapshot reads return them. hudi-rs looks for another live writer when an instant begins,
   which for a spare is one commit before it is used; what protects a commit is that hudi-rs refuses
   one whose instant is no longer pending or whose heartbeat expired.
+- **Beginning an instant fails halfway.** hudi-rs may leave it pending, and it archives no commit
+  after a pending one, so the active timeline grows until the next start completes or rolls it back.
+  No row is affected. The running writer leaves it alone, since it could be another engine's.
 - **A commit lands after the expiry** (assumption 3). The instant then has two completed files.
   hudi-rs has no lock between processes that would prevent it. Both name the same files, since the
   statuses were stored before the first commit was sent, and hudi-rs and Spark read each row once.

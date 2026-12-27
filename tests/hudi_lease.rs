@@ -37,6 +37,10 @@ struct Faults {
     skew_seconds: AtomicI64,
     /// Puts of paths that end with this fail.
     fail_put: Mutex<Option<String>>,
+    /// Puts of paths that end with this are stored and then fail.
+    lose_put_reply: Mutex<Option<String>>,
+    /// Gets and heads of paths that end with this fail.
+    fail_get: Mutex<Option<String>>,
     /// Real time that each delete of a write status takes.
     status_delete_ms: AtomicI64,
 }
@@ -51,6 +55,8 @@ impl Faults {
             fail_commit: AtomicI64::new(0),
             skew_seconds: AtomicI64::new(0),
             fail_put: Mutex::new(None),
+            lose_put_reply: Mutex::new(None),
+            fail_get: Mutex::new(None),
             status_delete_ms: AtomicI64::new(0),
         })
     }
@@ -72,6 +78,21 @@ impl Faults {
         let fails = self.fail_put.lock().unwrap().clone();
         fails.is_some_and(|suffix| path.ends_with(&suffix))
             || path.ends_with(".commit") && self.fail_commit.fetch_sub(1, SeqCst) == 1
+    }
+
+    fn loses_reply(&self, path: &str) -> bool {
+        let lost = self.lose_put_reply.lock().unwrap().clone();
+        lost.is_some_and(|suffix| path.ends_with(&suffix))
+    }
+
+    fn fails_get(&self, path: &str) -> bool {
+        let fails = self.fail_get.lock().unwrap().clone();
+        fails.is_some_and(|suffix| path.ends_with(&suffix))
+    }
+
+    /// Puts and deletes so far, unless `crash_after` was set.
+    fn changes(&self) -> i64 {
+        i64::MAX - self.crash_after.load(SeqCst)
     }
 
     fn before_change(&self) {
@@ -126,14 +147,18 @@ macro_rules! faulty_store {
                     payload: os::PutPayload,
                     options: os::PutOptions,
                 ) -> Result<os::PutResult> {
+                    let failed = || os::Error::Generic {
+                        store: "faulty",
+                        source: "injected".into(),
+                    };
                     if self.1.before_put(at.as_ref()).await {
-                        return Err(os::Error::Generic {
-                            store: "faulty",
-                            source: "injected".into(),
-                        });
+                        return Err(failed());
                     }
                     let result = self.0.put_opts(at, payload, options).await;
                     self.1.pass().await;
+                    if self.1.loses_reply(at.as_ref()) {
+                        return Err(failed());
+                    }
                     result
                 }
                 async fn put_multipart_opts(
@@ -150,6 +175,12 @@ macro_rules! faulty_store {
                     options: os::GetOptions,
                 ) -> Result<os::GetResult> {
                     self.1.pass().await;
+                    if self.1.fails_get(at.as_ref()) {
+                        return Err(os::Error::Generic {
+                            store: "faulty",
+                            source: "injected".into(),
+                        });
+                    }
                     let mut result = self.0.get_opts(at, options).await?;
                     self.skew(&mut result.meta);
                     Ok(result)
@@ -582,6 +613,73 @@ fn a_closed_writer_refuses_flushes_and_the_next_start_does_not_wait() {
     });
 }
 
+#[test]
+fn a_recorded_file_that_a_failed_commit_deleted_does_not_keep_the_writer_from_starting() {
+    paused(async {
+        for acked in [vec!["a"], vec![]] {
+            let table = TestTable::new().await;
+            let faults = Faults::new();
+            let writer = table.open(&faults).await.unwrap();
+            for id in &acked {
+                write(&writer, id).await.unwrap();
+            }
+            *faults.lose_put_reply.lock().unwrap() = Some(".json".into());
+            write(&writer, "b").await.unwrap_err();
+            *faults.lose_put_reply.lock().unwrap() = None;
+            faults.fail_commit.store(1, SeqCst);
+            writer.close().await.unwrap_err();
+            faults.kill();
+            let next = table.open(&Faults::new()).await.unwrap();
+            let stored = table.ids(hudi_core::table::QueryType::Snapshot).await;
+            assert_eq!(stored, acked);
+            next.close().await.unwrap();
+            assert_eq!(table.unfinished(), Vec::<String>::new());
+        }
+    });
+}
+
+#[test]
+fn a_start_that_cannot_tell_whether_a_recorded_file_exists_fails_and_keeps_it() {
+    paused(async {
+        let table = TestTable::new().await;
+        let faults = Faults::new();
+        let writer = table.open(&faults).await.unwrap();
+        write(&writer, "a").await.unwrap();
+        faults.kill();
+        let faults = Faults::new();
+        *faults.fail_get.lock().unwrap() = Some(".parquet".into());
+        let error = table.open(&faults).await.map(|_| ()).unwrap_err();
+        assert!(error.to_string().contains("status log head"), "{error}");
+        let next = table.open(&Faults::new()).await.unwrap();
+        next.close().await.unwrap();
+        table.check(&ids(&["a"]), &ids(&["a"])).await;
+    });
+}
+
+#[test]
+fn a_start_writes_nothing_for_instants_whose_statuses_are_deleted() {
+    paused(async {
+        let table = TestTable::new().await;
+        let start = || async {
+            let faults = Faults::new();
+            let writer = table.open(&faults).await.unwrap();
+            (faults.changes(), writer)
+        };
+        let (before, writer) = start().await;
+        for id in ["a", "b", "c"] {
+            write(&writer, id).await.unwrap();
+            writer.commit_pending().await.unwrap();
+        }
+        writer.close().await.unwrap();
+        let staged = Path::new(&table.location("table").local_path().unwrap())
+            .join(".hoodie/.spurdb-staged");
+        assert_eq!(std::fs::read_dir(staged).unwrap().count(), 3);
+        let (after, writer) = start().await;
+        assert_eq!(after, before);
+        writer.close().await.unwrap();
+    });
+}
+
 /// Runs `life` as a process that dies at its `n`-th write or delete, for every `n` until it lives.
 /// `then` starts the next process and checks the table.
 async fn crash_at_every_step<L, T>(
@@ -757,6 +855,10 @@ fn a_close_leaves_no_spare_and_the_next_start_does_not_wait() {
         commit_and_spare(&writer).await;
         writer.close().await.unwrap();
         assert_eq!(table.unfinished(), Vec::<String>::new());
+        // The commit loop still runs, and must begin nothing.
+        writer.commit_pending().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(table.unfinished(), Vec::<String>::new());
         let started = Instant::now();
         let next = table.open(&Faults::new()).await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -851,7 +953,7 @@ fn a_crash_while_an_expired_spare_is_rolled_back_holds_nothing_up() {
             let mut unfinished = table.unfinished();
             unfinished.retain(|name| !name.contains(".rollback."));
             assert_eq!(unfinished, Vec::<String>::new(), "step {step}: {left:?}");
-            // Not an incremental read: hudi-rs leaves archived commits out of it.
+            // Not an incremental read: hudi-rs refuses one that reaches archived commits.
             let stored = table.ids(hudi_core::table::QueryType::Snapshot).await;
             assert_eq!(stored, Vec::from_iter(acked), "step {step}: {left:?}");
         }
