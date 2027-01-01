@@ -132,7 +132,7 @@ jobs:
       - name: cargo commands opt out of default features
         run: |
           bad=$(grep -nE 'cargo (build|test|clippy|check|tree|run)\b' .github/workflows/ci.yml .githooks/pre-commit \
-            dashboard/playwright.config.ts scripts/local-e2e/run.sh scripts/local-dashboard/*.sh \
+            dashboard/playwright.config.ts dashboard/e2e/*.sh scripts/local-e2e/run.sh scripts/local-dashboard/*.sh \
             | grep -vE ':[[:space:]]*(#|- name:)|--no-default-features' || true)
           [ -z "$bad" ] || { echo "$bad"; echo 'add --no-default-features'; exit 1; }
 
@@ -201,7 +201,7 @@ jobs:
 
       # The engine tests download DuckDB's iceberg/icu/httpfs/aws extensions.
       - name: cargo test (read path)
-        run: cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib server && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_service && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_snapshot_tests && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --test read_path --test dashboard --test server
+        run: cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib server && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_service && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib query_snapshot_tests && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --lib eval_read_tests && cargo test --no-default-features --features duckdb-engine,dashboard,grpc --test read_path --test dashboard --test server --test scores --test datasets --test eval_api --test experiments --test experiment_dashboard
 
   # Every dependency is public: a clone with no GitHub credentials must fetch it.
   # Fetching is the proof; the other jobs compile every target.
@@ -285,7 +285,9 @@ jobs:
       # Compiled here so Playwright's server boot is a link-free start. Same features as
       # dashboard/playwright.config.ts, so Playwright reuses this binary.
       - name: compile the e2e stack
-        run: cargo test --no-default-features --features dashboard,duckdb-engine --test dashboard --no-run
+        run: |
+          cargo test --no-default-features --features dashboard,duckdb-engine --test dashboard --no-run
+          cargo build --no-default-features --features dashboard,duckdb-engine --bin spurdb
 
       - name: Playwright smoke
         working-directory: dashboard
