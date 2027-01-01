@@ -16,6 +16,8 @@ const ENVIRONMENT: Key = "trace.environment";
 const USER_ID: Key = "trace.user.id";
 const SESSION_ID: Key = "trace.session.id";
 const TRACE_NAME: Key = "trace.name";
+const CLAUDE_CODE_SCOPE: &str = "com.anthropic.claude_code.tracing";
+const CLAUDE_CODE_PROMPT: Key = "user_prompt";
 const TRACE_TAGS: Key = "trace.tags";
 const RELEASE: Key = "trace.release";
 const VERSION: Key = "trace.version";
@@ -269,7 +271,11 @@ pub fn convert_into<O: RowOut>(span: &Span, written_at_micros: i64, out: &mut O)
     let residual = attribute_map(
         span.attributes
             .iter()
-            .filter(|(key, _)| !key.starts_with(METADATA_PREFIX) && !is_flat_attribute(key)),
+            .filter(|(key, _)| !key.starts_with(METADATA_PREFIX) && !is_flat_attribute(key))
+            .filter(|(key, _)| {
+                !(key.as_str() == CLAUDE_CODE_PROMPT
+                    && span.scope_name.as_deref() == Some(CLAUDE_CODE_SCOPE))
+            }),
     );
     if !residual.is_empty() {
         out.set_str_map(col::ATTRIBUTES, residual);
@@ -848,7 +854,11 @@ fn input_output(span: &Span) -> (Option<Payload<'_>>, Option<Payload<'_>>) {
             other => Payload::Json(other.to_json()),
         })
     };
-    let input = explicit(OBSERVATION_INPUT);
+    let input = explicit(OBSERVATION_INPUT).or_else(|| {
+        (span.scope_name.as_deref() == Some(CLAUDE_CODE_SCOPE))
+            .then(|| explicit(CLAUDE_CODE_PROMPT))
+            .flatten()
+    });
     let output = explicit(OBSERVATION_OUTPUT);
     if input.is_some() && output.is_some() {
         return (input, output);
