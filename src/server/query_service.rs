@@ -37,7 +37,8 @@ pub async fn prepare(
         .await?
         .with_timeout(ui.read_timeout);
     let prices = Prices::load(ui.model_prices.as_deref())?;
-    let state = AppState::new(Arc::new(read), Arc::new(prices));
+    let mut state = AppState::new(Arc::new(read), Arc::new(prices));
+    state.evals = matches!(cfg.source, ReadSource::Iceberg(_));
     let source = match cfg.source {
         ReadSource::Iceberg(ice) => {
             tracing::info!(iceberg = %ice.describe(), "iceberg source");
@@ -48,7 +49,11 @@ pub async fn prepare(
             );
             let loaded = catalog.load_table(&table).await?;
             check_table_location(&loaded, ice.table_location().as_deref())?;
-            Source::Iceberg { catalog, table }
+            Source::Iceberg {
+                catalog,
+                table,
+                eval_dir: ice.eval_dir(),
+            }
         }
         ReadSource::Parquet { location } => Source::Parquet { location },
     };
