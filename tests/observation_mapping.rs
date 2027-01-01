@@ -409,3 +409,228 @@ fn non_message_span_events_do_not_fill_input_or_output() {
     sp.events = vec![event("retry", &[("attempt", AnyValue::Int(2))])];
     assert_eq!(io(&sp), (None, None));
 }
+
+const CLAUDE_CODE: &str = "com.anthropic.claude_code.tracing";
+
+fn attributes(sp: &Span) -> std::collections::BTreeMap<String, String> {
+    match convert(sp, 1).record.columns.get("attributes") {
+        Some(Value::StrMap(m)) => m.clone(),
+        None | Some(Value::Null) => Default::default(),
+        other => panic!("attributes: expected StrMap, got {other:?}"),
+    }
+}
+
+fn claude_code(name: &str, attrs: &[(&str, AnyValue)]) -> Span {
+    let mut sp = span(attrs);
+    sp.scope_name = Some(CLAUDE_CODE.into());
+    sp.name = name.into();
+    sp
+}
+
+#[test]
+fn claude_code_user_prompt_becomes_input() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[
+            ("user_prompt", s("why is the job slow?")),
+            ("user_prompt_length", AnyValue::Int(20)),
+        ],
+    );
+    assert_eq!(io(&sp), (Some("why is the job slow?".into()), None));
+    let a = attributes(&sp);
+    assert!(!a.contains_key("user_prompt"), "{a:?}");
+    assert_eq!(a["user_prompt_length"], "20");
+}
+
+#[test]
+fn claude_code_redacted_prompt_is_stored_verbatim() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[("user_prompt", s("<REDACTED>"))],
+    );
+    assert_eq!(io(&sp), (Some("<REDACTED>".into()), None));
+}
+
+#[test]
+fn user_prompt_from_another_scope_is_not_input() {
+    let mut sp = span(&[("user_prompt", s("hi"))]);
+    sp.scope_name = Some("some-other-sdk".into());
+    assert_eq!(io(&sp), (None, None));
+    assert_eq!(attributes(&sp)["user_prompt"], "hi");
+}
+
+#[test]
+fn claude_code_span_without_prompt_keeps_generic_mapping() {
+    let sp = claude_code(
+        "claude_code.llm_request",
+        &[("input.value", s("oi-in")), ("output.value", s("oi-out"))],
+    );
+    assert_eq!(io(&sp), (Some("oi-in".into()), Some("oi-out".into())));
+}
+
+#[test]
+fn claude_code_prompt_leaves_output_to_the_generic_mapping() {
+    let sp = claude_code(
+        "claude_code.interaction",
+        &[
+            ("user_prompt", s("q")),
+            ("output.value", s("ans")),
+            ("input.value", s("oi-in")),
+        ],
+    );
+    assert_eq!(io(&sp), (Some("q".into()), Some("ans".into())));
+}
+
+fn claude_tool(attrs: &[(&str, AnyValue)], events: Vec<SpanEvent>) -> Span {
+    let mut sp = claude_code("claude_code.tool", attrs);
+    sp.events = events;
+    sp
+}
+
+fn bash_output() -> SpanEvent {
+    event(
+        "tool.output",
+        &[("output", s("x")), ("bash_command", s("echo x"))],
+    )
+}
+
+#[test]
+fn claude_code_tool_arguments_and_output_event_fill_input_and_output() {
+    let sp = claude_tool(
+        &[("full_command", s("echo x")), ("bash_argv0", s("echo"))],
+        vec![bash_output()],
+    );
+    assert_eq!(
+        io(&sp),
+        (
+            Some(r#"{"full_command":"echo x"}"#.into()),
+            Some(r#"{"bash_command":"echo x","output":"x"}"#.into())
+        )
+    );
+    assert_eq!(attributes(&sp)["full_command"], "echo x");
+    assert!(payload(&sp, "events").unwrap().contains("tool.output"));
+}
+
+#[test]
+fn claude_code_tool_arguments_have_a_fixed_key_order() {
+    let sp = claude_tool(
+        &[("full_command", s("cat /a")), ("file_path", s("/a"))],
+        vec![],
+    );
+    let want = r#"{"file_path":"/a","full_command":"cat /a"}"#;
+    assert_eq!(io(&sp), (Some(want.into()), None));
+}
+
+#[test]
+fn claude_code_tool_output_values_are_stored_verbatim() {
+    let diff = r#"[{"oldStart":1,"lines":["-a","+b"]}]"#;
+    let sp = claude_tool(
+        &[("file_path", s("/a"))],
+        vec![event(
+            "tool.output",
+            &[("diff", s(diff)), ("file_path", s("/a"))],
+        )],
+    );
+    let want = serde_json::json!({"diff": diff, "file_path": "/a"}).to_string();
+    assert_eq!(io(&sp).1, Some(want));
+}
+
+#[test]
+fn claude_code_tool_output_events_become_an_array() {
+    let sp = claude_tool(
+        &[],
+        vec![bash_output(), event("tool.output", &[("output", s("y"))])],
+    );
+    let want = r#"[{"bash_command":"echo x","output":"x"},{"output":"y"}]"#;
+    assert_eq!(io(&sp), (None, Some(want.into())));
+}
+
+#[test]
+fn claude_code_tool_without_arguments_or_event_stays_empty() {
+    let sp = claude_tool(&[("tool_name", s("Grep"))], vec![]);
+    assert_eq!(io(&sp), (None, None));
+}
+
+#[test]
+fn tool_content_keys_are_mapped_only_on_claude_code_tool_spans() {
+    let attrs = [("full_command", s("echo x")), ("file_path", s("/a"))];
+    let mut other_scope = claude_tool(&attrs, vec![bash_output()]);
+    other_scope.scope_name = Some("some-other-sdk".into());
+    let mut execution = claude_tool(&attrs, vec![bash_output()]);
+    execution.name = "claude_code.tool.execution".into();
+    for sp in [other_scope, execution] {
+        assert_eq!(io(&sp), (None, None), "{} {:?}", sp.name, sp.scope_name);
+    }
+}
+
+#[test]
+fn explicit_observation_keys_win_over_claude_code_tool_content() {
+    let sp = claude_tool(
+        &[
+            ("full_command", s("echo x")),
+            ("trace.observation.input", s("in")),
+            ("trace.observation.output", s("out")),
+        ],
+        vec![bash_output()],
+    );
+    assert_eq!(io(&sp), (Some("in".into()), Some("out".into())));
+}
+
+#[test]
+fn claude_code_tool_output_keys_are_sorted() {
+    let keys = ["k", "c", "i", "a", "g", "e", "j", "b", "h", "d", "f"];
+    let attrs: Vec<(&str, AnyValue)> = keys.iter().map(|&k| (k, s(k))).collect();
+    let want = r#"{"a":"a","b":"b","c":"c","d":"d","e":"e","f":"f","g":"g","h":"h","i":"i","j":"j","k":"k"}"#;
+    for _ in 0..8 {
+        let sp = claude_tool(&[], vec![event("tool.output", &attrs)]);
+        assert_eq!(io(&sp).1.as_deref(), Some(want));
+    }
+}
+
+#[test]
+fn an_empty_tool_output_event_leaves_output_to_span_events() {
+    let sp = claude_tool(
+        &[],
+        vec![
+            event("tool.output", &[]),
+            event("gen_ai.choice", &[("content", s("c"))]),
+        ],
+    );
+    assert_eq!(
+        io(&sp).1,
+        Some(r#"{"event.name":"gen_ai.choice","content":"c"}"#.into())
+    );
+}
+
+#[test]
+fn explicit_input_keeps_claude_code_tool_output() {
+    let sp = claude_tool(
+        &[
+            ("full_command", s("echo x")),
+            ("trace.observation.input", s("in")),
+        ],
+        vec![bash_output()],
+    );
+    let want = r#"{"bash_command":"echo x","output":"x"}"#;
+    assert_eq!(io(&sp), (Some("in".into()), Some(want.into())));
+}
+
+#[test]
+fn claude_code_tool_redacted_and_truncated_values_are_stored_verbatim() {
+    let cut = r#"[{"oldStart":1,"lines":["-a","#;
+    let sp = claude_tool(
+        &[("full_command", s("<REDACTED>"))],
+        vec![event(
+            "tool.output",
+            &[("diff", s(cut)), ("file_path", s("/a"))],
+        )],
+    );
+    let want_out = serde_json::json!({"diff": cut, "file_path": "/a"}).to_string();
+    assert_eq!(
+        io(&sp),
+        (
+            Some(r#"{"full_command":"<REDACTED>"}"#.into()),
+            Some(want_out)
+        )
+    );
+}
