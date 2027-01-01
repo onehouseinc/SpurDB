@@ -1,7 +1,8 @@
 // Copyright 2026 Onehouse, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engine-independent read gate: SELECT-only over `traces` and `traces_latest`.
+//! Engine-independent read gate: SELECT-only over `traces`, `traces_latest` and the eval
+//! relations (`evals::RELATIONS`).
 //! The only write guard: DuckDB can write inside the table's location.
 //! Never import `query_service::duckdb_engine` from here.
 
@@ -18,6 +19,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::ReadError;
+use crate::common::evals;
 
 // The consumer contract (docs/configurations.md); extend deliberately.
 const ALLOWED_FUNCTIONS: &[&str] = &[
@@ -102,6 +104,91 @@ fn latest_query() -> Query {
     )
 }
 
+/// `scores`: one row per `score_id`, resolved by row kind (design §4.4), never by clock
+/// alone: the highest-revision `UPDATE`, else the earliest `CREATE` (ties by content hash).
+/// A `DELETE` row, or no `CREATE`, hides the score.
+fn scores_query() -> Query {
+    parse_query(&format!(
+        "SELECT score_id, name, value_type, numeric_value, boolean_value, categorical_value, \
+         explanation, metadata, subject_type, subject_id, trace_id, source, evaluator_name, \
+         evaluator_version, revision, created_at, written_at AS updated_at \
+         FROM (SELECT *, \
+         min(CASE WHEN op = 'CREATE' THEN written_at END) OVER (PARTITION BY score_id) AS created_at, \
+         count(CASE WHEN op = 'DELETE' THEN 1 END) OVER (PARTITION BY score_id) AS deletes, \
+         row_number() OVER (PARTITION BY score_id \
+         ORDER BY CASE WHEN op = 'UPDATE' THEN revision ELSE 0 END DESC, written_at, content_hash) AS pick \
+         FROM {}) AS r \
+         WHERE pick = 1 AND deletes = 0 AND created_at IS NOT NULL",
+        evals::rows_view(evals::SCORES)
+    ))
+}
+
+/// Dataset relations (design §5.3). A version's members join to the item revisions it
+/// pins, which the reader can see whenever it sees the version (§5.2).
+fn dataset_queries() -> [(&'static str, Query); 5] {
+    let datasets = evals::rows_view(evals::DATASETS);
+    let items = evals::rows_view(evals::DATASET_ITEMS);
+    let versions = evals::rows_view(evals::DATASET_VERSIONS);
+    const ITEM: &str = "dataset_id, item_id, revision, revision_id, input, expected_output, \
+         metadata, status, source_trace_id, source_span_id, source_written_at";
+    [
+        (
+            evals::DATASETS,
+            parse_query(&format!(
+                "SELECT dataset_id, name, description, metadata, input_schema, \
+                 expected_output_schema, status, revision, created_at, written_at AS updated_at \
+                 FROM (SELECT *, \
+                 min(CASE WHEN revision = 1 THEN written_at END) OVER (PARTITION BY dataset_id) AS created_at, \
+                 row_number() OVER (PARTITION BY dataset_id ORDER BY revision DESC, written_at DESC) AS pick \
+                 FROM {datasets}) AS r WHERE pick = 1"
+            )),
+        ),
+        (
+            evals::DATASET_ITEMS,
+            parse_query(&format!(
+                "SELECT {ITEM}, created_at, written_at AS updated_at \
+                 FROM (SELECT *, \
+                 min(CASE WHEN revision = 1 THEN written_at END) OVER (PARTITION BY dataset_id, item_id) AS created_at, \
+                 row_number() OVER (PARTITION BY dataset_id, item_id ORDER BY revision DESC, written_at DESC) AS pick \
+                 FROM {items}) AS r WHERE pick = 1 AND status <> 'deleted'"
+            )),
+        ),
+        (
+            "dataset_item_revisions",
+            parse_query(&format!("SELECT {ITEM}, written_at FROM {items}")),
+        ),
+        (
+            evals::DATASET_VERSIONS,
+            parse_query(&format!(
+                "SELECT dataset_id, version, description, source, item_count, written_at AS created_at \
+                 FROM (SELECT *, \
+                 count(CASE WHEN row_kind = 'member' THEN 1 END) OVER (PARTITION BY dataset_id, version) AS item_count \
+                 FROM {versions}) AS r WHERE row_kind = 'header'"
+            )),
+        ),
+        (
+            "dataset_version_items",
+            parse_query(&format!(
+                "SELECT m.dataset_id, m.version, m.item_id, m.item_revision, m.item_revision_id, \
+                 i.input, i.expected_output, i.metadata, i.source_trace_id, i.source_span_id, \
+                 i.source_written_at \
+                 FROM {versions} AS m JOIN {items} AS i \
+                 ON i.dataset_id = m.dataset_id AND i.revision_id = m.item_revision_id \
+                 WHERE m.row_kind = 'member'"
+            )),
+        ),
+    ]
+}
+
+/// Names a query may not give a CTE: the relations, and the views their expansions read.
+fn reserved(name: &str) -> bool {
+    matches!(name, "traces" | "traces_latest")
+        || evals::RELATIONS.contains(&name)
+        || evals::EVAL_TABLES
+            .iter()
+            .any(|(table, _)| name == evals::rows_view(table))
+}
+
 fn parse_query(sql: &str) -> Query {
     let mut statements =
         Parser::parse_sql(&GenericDialect {}, sql).expect("generated filter SQL must parse");
@@ -117,6 +204,7 @@ struct Scoper {
     pending_withs: Vec<Option<With>>,
     traces_query: Query,
     latest_query: Query,
+    eval_queries: Vec<(&'static str, Query)>,
 }
 
 impl Scoper {
@@ -171,7 +259,7 @@ impl VisitorMut for Scoper {
                     ));
                 }
                 let name = cte.alias.name.value.to_ascii_lowercase();
-                if name == "traces" || name == "traces_latest" {
+                if reserved(&name) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "a CTE cannot be named {name}"
                     )));
@@ -277,8 +365,17 @@ impl VisitorMut for Scoper {
                         "qualified table references are not allowed: {name}"
                     )));
                 };
-                let latest = ident.value.eq_ignore_ascii_case("traces_latest");
-                if latest || ident.value.eq_ignore_ascii_case("traces") {
+                let relation = ident.value.to_ascii_lowercase();
+                let scoped = match relation.as_str() {
+                    "traces" => Some(&self.traces_query),
+                    "traces_latest" => Some(&self.latest_query),
+                    other => self
+                        .eval_queries
+                        .iter()
+                        .find(|(name, _)| *name == other)
+                        .map(|(_, query)| query),
+                };
+                if let Some(scoped) = scoped {
                     // The Derived replacement would silently drop these.
                     if !with_hints.is_empty()
                         || version.is_some()
@@ -289,22 +386,17 @@ impl VisitorMut for Scoper {
                         || !index_hints.is_empty()
                     {
                         return ControlFlow::Break(ReadError::Rejected(format!(
-                            "unsupported modifiers on traces: {name}"
+                            "unsupported modifiers on {name}"
                         )));
                     }
                     let table_alias = alias.clone().unwrap_or_else(|| traces_alias(&ident.value));
-                    let scoped = if latest {
-                        &self.latest_query
-                    } else {
-                        &self.traces_query
-                    };
                     *table_factor = TableFactor::Derived {
                         lateral: false,
                         subquery: Box::new(scoped.clone()),
                         alias: Some(table_alias),
                         sample: None,
                     };
-                } else if !self.cte_in_scope(&ident.value.to_ascii_lowercase()) {
+                } else if !self.cte_in_scope(&relation) {
                     return ControlFlow::Break(ReadError::Rejected(format!(
                         "unknown relation: {name}"
                     )));
@@ -328,7 +420,7 @@ pub enum Checked {
     Explain(String),
 }
 
-/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` expanded.
+/// A single `SELECT` or plain `EXPLAIN` of one, with `traces_latest` and the eval relations expanded.
 pub fn validate(sql: &str) -> Result<Checked, ReadError> {
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|e| ReadError::InvalidQuery(e.to_string()))?;
@@ -388,6 +480,9 @@ fn scope(mut query: Box<Query>) -> Result<String, ReadError> {
         pending_withs: Vec::new(),
         traces_query: traces_query(),
         latest_query: latest_query(),
+        eval_queries: std::iter::once((evals::SCORES, scores_query()))
+            .chain(dataset_queries())
+            .collect(),
     };
     if let ControlFlow::Break(err) = VisitMut::visit(query.as_mut(), &mut scoper) {
         return Err(err);
@@ -810,6 +905,41 @@ mod tests {
         ok("SELECT traces_latest.span_id FROM traces_latest");
         ok("SELECT l.span_id FROM traces_latest l JOIN traces t ON t.span_id = l.span_id");
         ok("SELECT count(*) FROM TRACES_LATEST");
+    }
+
+    #[test]
+    fn scores_resolve_over_their_stored_rows_which_no_query_can_name() {
+        let out =
+            ok("SELECT s.score_id FROM scores s JOIN traces_latest t ON t.trace_id = s.trace_id");
+        assert!(out.contains("FROM scores_rows) AS r"), "{out}");
+        assert!(out.contains(") s JOIN"), "{out}");
+        ok("SELECT scores.revision FROM scores");
+        for sql in [
+            "SELECT * FROM scores_rows",
+            "SELECT * FROM main.scores",
+            "WITH scores AS (SELECT 1) SELECT * FROM scores",
+            "WITH scores_rows AS (SELECT 1) SELECT * FROM scores",
+            "SELECT * FROM scores TABLESAMPLE (10 PERCENT)",
+        ] {
+            rejected(sql);
+        }
+    }
+
+    #[test]
+    fn every_eval_relation_expands_and_none_can_be_shadowed() {
+        for relation in crate::common::evals::RELATIONS {
+            let out = ok(&format!("SELECT count(*) FROM {relation}"));
+            assert!(out.contains("_rows"), "{relation}: {out}");
+            rejected(&format!(
+                "WITH {relation} AS (SELECT 1) SELECT * FROM {relation}"
+            ));
+            rejected(&format!("SELECT * FROM main.{relation}"));
+        }
+        for (table, _) in crate::common::evals::EVAL_TABLES {
+            let rows = crate::common::evals::rows_view(table);
+            rejected(&format!("SELECT * FROM {rows}"));
+            rejected(&format!("WITH {rows} AS (SELECT 1) SELECT 1"));
+        }
     }
 
     #[test]
