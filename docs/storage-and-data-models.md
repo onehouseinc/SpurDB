@@ -158,12 +158,101 @@ SpurDB maps SDK attributes such as `gen_ai.input.messages` and `gen_ai.output.me
 
 `trace_id` and `span_id` together identify a span. Within each flush, `written_at` breaks ties between versions of that key: the row with the greatest value wins. Equal values keep the first row seen. Retries in later flushes remain separate stored rows; query `traces_latest` for one row per span (see [Query Schema](#query-schema)).
 
+## Eval Tables
+
+Eval records are judgments about traces, such as scores from an evaluator, a person or the application. They are stored in their own Iceberg tables in the same catalog and namespace as the trace table, never as spans. With a storage path, they live at `<database>/evals/<table>`, for example `default_db/evals/scores`. The writer creates them at start. If it cannot, for example because a table's columns, types, nullability or `spurdb.eval-table-version` differ from the build, it logs a warning, keeps writing traces, and answers `503` on that table's routes; the other eval tables stay writable. Plain Parquet mode has no eval tables.
+
+The query service reads the eval tables next to `traces`, loading them as one set at each refresh. With a storage path it allows `<database>/evals/`, so a table the writer creates later is read after the next refresh, without a restart. Without a storage path the catalog chooses locations, so only the eval tables that exist when the query service starts are readable; one created later fails the queries that read it until the query service restarts. A table whose version or columns differ from the build also fails the queries that read it, and trace queries are unaffected. Eval tables are queried through the resolved relations in [Query Schema](#query-schema), never as stored rows.
+
+Every eval table sets `commit.retry.num-retries=0`, so a commit that conflicts with another writer returns to SpurDB instead of being retried by the Iceberg library. Each eval write commits to one table in one Iceberg commit, and an edit that must not lose a concurrent change re-checks its precondition after a conflict.
+
+### Scores
+
+`scores` keeps one row per score write; nothing is rewritten. The writer serves `POST /api/v1/scores`, `PATCH /api/v1/scores/{score_id}` (with `if_revision`; the body replaces the score's content) and `DELETE /api/v1/scores/{score_id}`, and answers `501` in Parquet mode. Each row has `op` `CREATE`, `UPDATE` or `DELETE`, and a `score_id` resolves at read to one current score: the `UPDATE` with the highest `revision`, otherwise the `CREATE` with the smallest `written_at` (ties broken by `content_hash`). A score with any `DELETE` row is deleted. `written_at` never orders updates. A `DELETE` row is written without reading the score, so it carries only `score_id`, `op`, `revision` (0), `content_hash` and `written_at`; every other column is null.
+
+| Column | Type | Description |
+|---|---|---|
+| `score_id` | string | Client-supplied or server-generated id |
+| `name` | string | Metric name |
+| `value_type` | string | `NUMERIC`, `BOOLEAN` or `CATEGORICAL` |
+| `numeric_value` | double | Set when `value_type` is `NUMERIC`; finite |
+| `boolean_value` | boolean | Set when `value_type` is `BOOLEAN` |
+| `categorical_value` | string | Set when `value_type` is `CATEGORICAL` |
+| `explanation` | string | Optional free text |
+| `metadata` | string | Optional canonical JSON: sorted keys, no insignificant whitespace |
+| `subject_type` | string | `TRACE` or `SPAN` |
+| `subject_id` | string | The trace or span id; not checked against `traces` |
+| `trace_id` | string | Required when `subject_type` is `SPAN` |
+| `source` | string | `APPLICATION`, `HUMAN` or `EVALUATOR` |
+| `evaluator_name` | string | Optional |
+| `evaluator_version` | string | Optional |
+| `op` | string | `CREATE`, `UPDATE` or `DELETE`, set by the server |
+| `revision` | long | `1` on a `CREATE`; an `UPDATE` carries the revision it replaced plus one |
+| `content_hash` | string | Hash of the score's content, written by the server |
+| `written_at` | timestamptz | Server time of the write; informational |
+
+### Datasets
+
+A dataset is a curated set of items, each an `input` with an optional `expected_output`, published as immutable versions. Three tables hold it, and none is ever rewritten: `datasets` keeps one row per dataset revision, `dataset_items` one row per item revision, and `dataset_versions` one header row plus one member row per item for each published version, all written in one commit. A version names the exact item revisions it contains, so editing or deleting an item later never changes a published version.
+
+The writer serves these routes, and answers `501` in Parquet mode:
+
+| Route | Does |
+|---|---|
+| `POST /api/v1/datasets` | Creates a dataset. `name` is unique among datasets that are not archived. Retrying with the same content returns the same dataset |
+| `PATCH /api/v1/datasets/{dataset_id}` | Replaces the content and `status` (`active` or `archived`), with `if_revision` |
+| `POST /api/v1/datasets/{dataset_id}/items` | Adds up to 1000 items, all or none. Without `item_id`, the id is a hash of the dataset and the input, so identical inputs are one item. An item already added with the same content is a retry and is not written again |
+| `PATCH /api/v1/datasets/{dataset_id}/items/{item_id}` | Replaces the item's content and `status` (`active` or `archived`), with `if_revision` |
+| `DELETE /api/v1/datasets/{dataset_id}/items/{item_id}?if_revision=N` | Writes a `deleted` revision that keeps the item's content. A deleted item cannot be edited or added again |
+| `POST /api/v1/datasets/{dataset_id}/versions` | Publishes the current revision of every `active` item as the next version. If those equal the latest version's members, it returns that version with `"created": false` |
+
+A stale `if_revision` gets `409` with `current_revision`, unless the request repeats the edit that made the current revision, which succeeds without writing. Writes to an archived dataset get `409`. That check is not part of the item or version commit, so one write already past it when the archive commits can still land. An omitted `expected_output` or `metadata` is stored as null, while JSON `null` is stored as the text `null`.
+
+`datasets`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id` | string | Client-supplied or server-generated id |
+| `name` | string | Unique among datasets that are not archived |
+| `description` | string | Optional |
+| `metadata`, `input_schema`, `expected_output_schema` | string | Optional canonical JSON; the schemas are stored, not enforced |
+| `status` | string | `active` or `archived` |
+| `revision` | long | `1` at creation, plus one per edit |
+| `written_at` | timestamptz | Server time of the write |
+
+`dataset_items`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id`, `item_id` | string | The item's key |
+| `revision` | long | `1` when added, plus one per edit or delete |
+| `revision_id` | string | Hash of the key, revision and content; a version member names it |
+| `input` | string | Canonical JSON |
+| `expected_output`, `metadata` | string | Optional canonical JSON |
+| `status` | string | `active`, `archived` or `deleted` |
+| `source_trace_id`, `source_span_id` | string | Optional: the span the item was copied from; not checked against `traces` |
+| `source_written_at` | timestamptz | Optional: which stored version of that span was copied |
+| `written_at` | timestamptz | Server time of the write |
+
+`dataset_versions`:
+
+| Column | Type | Description |
+|---|---|---|
+| `dataset_id` | string | |
+| `version` | long | `1`, `2`, `3` … per dataset |
+| `row_kind` | string | `header` or `member` |
+| `item_id`, `item_revision`, `item_revision_id` | string, long, string | Member rows: the exact item revision in the version |
+| `description` | string | Header row: optional notes |
+| `source` | string | Header row: optional canonical JSON, such as `{table, snapshot_id, query}`; stored, not verified |
+| `written_at` | timestamptz | Server time of the publish |
+
 ## Query Schema
 
-Two relations are queryable:
+Three relations are queryable:
 
 - `traces`: every stored row. A span written more than once (an exporter retry, or the same export sent again) appears once per write.
 - `traces_latest`: one row per span, the one with the newest `written_at`. The dashboard reads this relation. Spans are grouped by `trace_id`, `span_id` and `start_time`, so time filters still prune partitions; writes of one span with different start times count as different spans.
+- `scores`: one row per current score, resolved as [Scores](#scores) describes; deleted scores are left out. It has the stored content columns plus `revision` (the `if_revision` for the next update), `created_at` (the `written_at` of the winning `CREATE`) and `updated_at` (the `written_at` of the row that holds the current value). Both are writer clock readings, so with writers on skewed clocks `updated_at` can be earlier than `created_at`. Join it to spans on `trace_id`, and on `subject_id` = `span_id` for `SPAN` scores. Without the Iceberg table format, a query that reads `scores` fails.
 
 The query service exposes the 43 stored V1 columns plus these four nullable `double` (`Float64` / SQL `DOUBLE`) columns. They are computed on read, not stored in Parquet or Iceberg.
 
@@ -178,7 +267,7 @@ Missing, empty, non-object or malformed JSON gives null totals.
 
 Map columns are read with subscripts, for example `attributes['http.response.status_code']`, which return the value or null. `map_keys`, `map_values` and `cardinality` are also available; `element_at` and `map_extract` return the value wrapped in a one-element list. `events` and the `*_details` columns are JSON text, read with `json_extract`, `json_extract_string` and `json_array_length`.
 
-Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces` and `traces_latest`. A query may call only these functions; any other is rejected with `function not allowed`:
+Queries are a single `SELECT`, or a plain `EXPLAIN` of one, over `traces`, `traces_latest` and `scores`. A plan does not say which table a scan reads, so in a query that reads `scores` every scan is shown as `SCAN`. A query may call only these functions; any other is rejected with `function not allowed`:
 
 | Kind | Functions |
 |---|---|
